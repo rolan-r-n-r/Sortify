@@ -15,6 +15,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.model_selection import train_test_split, cross_val_score
 from sklearn.metrics import accuracy_score, classification_report
 from datetime import datetime
+from .file_utils import is_text_file as _is_text_file_util
 
 # Try to import text extraction libraries, but make them optional
 try:
@@ -831,28 +832,12 @@ class AIFileClassifier:
             return False
     
     def _is_text_file(self, file_path):
-        """Check if file is likely a text file based on extension
-        
-        Args:
-            file_path: Path to the file to check
-            
-        Returns:
-            bool: True if the file has a known text extension, False otherwise
+        """Check if file is likely a text file based on extension.
+
+        Delegates to :func:`core.file_utils.is_text_file` — the single
+        source of truth for the canonical text-extension list.
         """
-        text_extensions = [
-            # Documentation formats
-            '.txt', '.md', '.rst', '.rtf', '.tex', '.adoc', '.wiki',
-            # Data formats
-            '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
-            # Web formats
-            '.html', '.htm', '.css', '.scss', '.sass', '.less', '.js', '.jsx', '.ts', '.tsx',
-            # Programming languages
-            '.py', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.php', '.rb', '.pl', '.swift',
-            '.go', '.rs', '.kt', '.scala', '.sh', '.bash', '.ps1', '.bat', '.sql',
-            # Log and config files
-            '.log', '.properties', '.env'
-        ]
-        return file_path.suffix.lower() in text_extensions
+        return _is_text_file_util(file_path)
     
     def train(self, file_paths, categories):
         """Train the classifier on file examples
