@@ -1,9 +1,9 @@
 import os
 from pathlib import Path
-import mimetypes
 import sys
 import importlib.util
 import logging
+from .file_utils import is_text_file as _is_text_file_util
 
 logger = logging.getLogger('Sortify')
 
@@ -234,9 +234,15 @@ class FileCategorizationAI:
         return 'misc/other'
 
     def _is_text_file(self, file_path):
-        """Check if file is text-based"""
-        mime_type, _ = mimetypes.guess_type(str(file_path))
-        return mime_type and mime_type.startswith('text')
+        """Check if file is likely a text file based on extension.
+
+        Delegates to :func:`core.file_utils.is_text_file` — the single
+        source of truth for the canonical text-extension list.  This
+        replaces the previous ``mimetypes.guess_type()`` approach, which
+        was OS-dependent and could give different results on Windows vs
+        Linux for the same extension.
+        """
+        return _is_text_file_util(file_path)
 
     def _analyze_text_content(self, content):
         """Analyze text content using spaCy or basic pattern matching"""
