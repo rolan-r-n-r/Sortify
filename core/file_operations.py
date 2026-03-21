@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QMessageBox, QInputDialog, QFileDialog
 # imported inside __init__ as a fallback.  This breaks the potential circular
 # import chain: main_window → file_operations → history → (anything back).
 from .safety_manager import SafetyManager
+from .file_utils import is_text_file as _is_text_file_util
 from .duplicate_finder import DuplicateFinder
 import logging
 import concurrent.futures
@@ -1581,28 +1582,12 @@ class FileOperations:
         return category_path
         
     def _is_text_file(self, file_path):
-        """Check if file is likely a text file based on extension
-        
-        Args:
-            file_path: Path to the file to check
-            
-        Returns:
-            bool: True if the file has a known text extension, False otherwise
+        """Check if file is likely a text file based on extension.
+
+        Delegates to :func:`core.file_utils.is_text_file` — the single
+        source of truth for the canonical text-extension list.
         """
-        text_extensions = [
-            # Documentation formats
-            '.txt', '.md', '.rst', '.rtf', '.tex', '.adoc', '.wiki',
-            # Data formats
-            '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf',
-            # Web formats
-            '.html', '.htm', '.css', '.scss', '.sass', '.less', '.js', '.jsx', '.ts', '.tsx',
-            # Programming languages
-            '.py', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.php', '.rb', '.pl', '.swift',
-            '.go', '.rs', '.kt', '.scala', '.sh', '.bash', '.ps1', '.bat', '.sql',
-            # Log and config files
-            '.log', '.properties', '.env'
-        ]
-        return file_path.suffix.lower() in text_extensions
+        return _is_text_file_util(file_path)
     
     def _is_binary_file(self, file_path, sample_size=8192):
         """Detect if a file is binary by checking for null bytes and non-text characters
