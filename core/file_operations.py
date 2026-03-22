@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QMessageBox, QInputDialog, QFileDialog
 # imported inside __init__ as a fallback.  This breaks the potential circular
 # import chain: main_window → file_operations → history → (anything back).
 from .safety_manager import SafetyManager
-from .file_utils import is_text_file as _is_text_file_util
+from .file_utils import is_text_file as _is_text_file_util, is_binary_file as _is_binary_file_util
 from .duplicate_finder import DuplicateFinder
 import logging
 import concurrent.futures
@@ -1590,60 +1590,19 @@ class FileOperations:
         return _is_text_file_util(file_path)
     
     def _is_binary_file(self, file_path, sample_size=8192):
-        """Detect if a file is binary by checking for null bytes and non-text characters
-        
+        """Detect if a file is binary.
+
+        Delegates to :func:`core.file_utils.is_binary_file` — the single
+        source of truth that combines null-byte detection, magic-byte
+        signatures, and a non-printable character ratio check.
+
         Args:
-            file_path: Path to the file to check
-            sample_size: Number of bytes to read for detection (default: 8KB)
-            
+            file_path: Path to the file to check.
+            sample_size: Number of bytes to sample (default: 8 192).
+
         Returns:
-            bool: True if file appears to be binary, False if it appears to be text
+            bool: True if file appears to be binary, False otherwise.
         """
-        try:
-            # Read a sample of the file in binary mode
-            with open(file_path, 'rb') as f:
-                chunk = f.read(sample_size)
-            
-            # Empty file is considered text
-            if not chunk:
-                return False
-            
-            # Check for null bytes (strong indicator of binary)
-            if b'\x00' in chunk:
-                return True
-            
-            # Check for common binary file magic bytes
-            binary_signatures = [
-                b'\x89PNG',           # PNG
-                b'\xFF\xD8\xFF',     # JPEG
-                b'GIF87a',           # GIF87a
-                b'GIF89a',           # GIF89a
-                b'BM',               # BMP
-                b'RIFF',             # RIFF (WAV, AVI, etc.)
-                b'\x1F\x8B',         # GZIP
-                b'PK\x03\x04',       # ZIP
-                b'\x7FELF',          # ELF executable
-                b'MZ',               # Windows executable
-                b'%PDF',             # PDF (actually text-based but often binary content)
-            ]
-            
-            for signature in binary_signatures:
-                if chunk.startswith(signature):
-                    return True
-            
-            # Count non-text characters (excluding common control chars like \n, \r, \t)
-            text_chars = bytearray({7, 8, 9, 10, 12, 13, 27} | set(range(0x20, 0x7F)) | set(range(0x80, 0x100)))
-            non_text_count = sum(1 for byte in chunk if byte not in text_chars)
-            
-            # If more than 30% non-text characters, consider it binary
-            if non_text_count / len(chunk) > 0.3:
-                return True
-            
-            return False
-            
-        except Exception as e:
-            # If we can't determine, assume it's binary to be safe
-            print(f"Warning: Could not determine if {file_path.name} is binary: {str(e)}")
-            return True
+        return _is_binary_file_util(file_path, sample_size=sample_size)
 
 # FileOrganizationApp class and related code removed as it's redundant with the PyQt6 implementation
