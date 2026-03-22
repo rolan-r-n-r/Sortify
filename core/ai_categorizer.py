@@ -15,7 +15,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.model_selection import train_test_split, cross_val_score
 from sklearn.metrics import accuracy_score, classification_report
 from datetime import datetime
-from .file_utils import is_text_file as _is_text_file_util
+from .file_utils import is_text_file as _is_text_file_util, is_binary_file as _is_binary_file_util
 
 # Try to import text extraction libraries, but make them optional
 try:
@@ -794,42 +794,19 @@ class AIFileClassifier:
         return result
     
     def _is_binary_file(self, file_path):
-        """Check if file is binary by reading first chunk and checking for null bytes.
-        
-        This is a heuristic approach - binary files typically contain null bytes
-        while text files don't. We read the first 8KB to detect binary content.
-        
+        """Check if file is binary.
+
+        Delegates to :func:`core.file_utils.is_binary_file` — the single
+        source of truth that combines null-byte detection, magic-byte
+        signatures, and a non-printable character ratio check.
+
         Args:
-            file_path: Path to the file to check
-            
+            file_path: Path to the file to check.
+
         Returns:
-            bool: True if file appears to be binary, False if it appears to be text
+            bool: True if file appears to be binary, False otherwise.
         """
-        try:
-            # Read first 8KB of file
-            with open(file_path, 'rb') as f:
-                chunk = f.read(8192)
-            
-            # Empty file is not binary
-            if not chunk:
-                return False
-            
-            # Check for null bytes (common in binary files, rare in text)
-            if b'\x00' in chunk:
-                return True
-            
-            # Check percentage of non-printable characters
-            # Text files should have mostly printable characters
-            non_printable_count = sum(1 for byte in chunk if byte < 32 and byte not in (9, 10, 13))
-            non_printable_ratio = non_printable_count / len(chunk)
-            
-            # If more than 30% non-printable, likely binary
-            return non_printable_ratio > 0.3
-            
-        except Exception as e:
-            logging.debug(f"Error checking if file is binary {file_path}: {e}")
-            # On error, assume text to allow processing to continue
-            return False
+        return _is_binary_file_util(file_path)
     
     def _is_text_file(self, file_path):
         """Check if file is likely a text file based on extension.
