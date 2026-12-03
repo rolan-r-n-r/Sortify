@@ -1,5 +1,6 @@
 import os
 import errno
+import ntpath
 import shutil
 import tempfile
 from pathlib import Path
@@ -801,7 +802,7 @@ class FileOperations:
             return category_path
 
         cat_str = str(category_path).strip()
-        if Path(cat_str).is_absolute() or cat_str.startswith(('/', '\\')):
+        if Path(cat_str).is_absolute() or cat_str.startswith(('/', '\\')) or ntpath.splitdrive(cat_str)[0]:
             return cat_str
 
         template = str(self.config_manager.get('destination_template', '{Category}') or '{Category}').strip()
@@ -845,11 +846,16 @@ class FileOperations:
 
         cat_path = Path(cat_str)
         base_resolved = self.base_dir.resolve()
+        has_drive = bool(ntpath.splitdrive(cat_str)[0])
 
-        if cat_path.is_absolute() or cat_str.startswith(('/', '\\')):
+        if cat_path.is_absolute() or cat_str.startswith(('/', '\\')) or has_drive:
             if not allow_absolute:
                 raise ValueError(
                     f"Destination path must be relative to organization folder: {category_path}"
+                )
+            if has_drive and not cat_path.is_absolute():
+                raise ValueError(
+                    f"Destination path cannot use drive-relative or foreign drive prefix: {category_path}"
                 )
             dest_dir = self._validate_path(cat_path, must_exist=False, operation_type=operation_type)
             return dest_dir

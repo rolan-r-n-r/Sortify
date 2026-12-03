@@ -74,6 +74,7 @@ def sec_env(tmp_path, monkeypatch):
         "documents/../../escape",
         "/etc/passwd",
         "C:/Windows/System32",
+        "D:drive_relative",
         "bad\x00dest",
         "",
     ],
