@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller>=6.12.0
+pyinstaller-hooks-contrib>=2025.1
+pefile>=2023.2.7; sys_platform == 'win32'

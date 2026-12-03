@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Sortify"
+version = "2026.2.22"
+description = "AI-powered intelligent file organization system"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Rolan Lobo" }]
+dependencies = [
+    "PyQt6>=6.9.1",
+    "apscheduler>=3.10.1",
+    "numpy>=1.26.0,<3.0.0",
+    "pillow>=11.1.0",
+    "scikit-learn>=1.2.2",
+    "spacy>=3.8.7",
+    "tabulate>=0.9.0",
+    "watchdog>=4.0.0",
+    "sentence-transformers>=2.2.0",
+    "pypdf>=4.0.0",
+    "python-docx>=1.0.0",
+    "opencv-python>=4.8.0.74",
+    "pywin32>=306; sys_platform == 'win32'",
+    "pywin32-ctypes>=0.2.3; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+build = ["pyinstaller>=6.12.0", "pyinstaller-hooks-contrib>=2025.1"]
+
+[project.scripts]
+sortify = "main:main"
+
+[tool.setuptools]
+packages = ["core", "ui"]
