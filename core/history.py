@@ -7,6 +7,7 @@ import logging
 import threading
 import multiprocessing
 import shutil
+import uuid
 from pathlib import Path
 
 # Create a logger
@@ -18,28 +19,12 @@ MAX_HISTORY_RECORDS = 10000  # Maximum number of history records to retain
 CLEANUP_ON_STARTUP = True  # Enable automatic cleanup on startup
 DATABASE_SIZE_WARNING_MB = 100  # Warn if database exceeds this size in MB
 
+from .paths import enforce_private_permissions, get_data_dir as _paths_get_data_dir
+
 def get_data_dir():
     """Get the data directory path, handling both development and frozen environments"""
-    # Check if running as executable
-    if getattr(sys, 'frozen', False):
-        # When running as executable, use the user's AppData directory
-        if sys.platform == 'win32':  # Windows
-            app_data = os.path.join(os.environ['APPDATA'], 'Sortify')
-            data_dir = Path(app_data) / "data"
-        elif sys.platform == 'darwin':  # macOS
-            app_data = os.path.expanduser('~/Library/Application Support/Sortify')
-            data_dir = Path(app_data) / "data"
-        else:  # Linux and others
-            app_data = os.path.expanduser('~/.sortify')
-            data_dir = Path(app_data) / "data"
-    else:
-        # In development, use the data directory in the current working directory
-        data_dir = Path("data")
-    
-    # Create directory if it doesn't exist
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = _paths_get_data_dir()
     logger.info(f"Using data directory: {data_dir.absolute()}")
-    
     return data_dir
 
 def check_file_permissions(file_path):
@@ -179,9 +164,8 @@ class HistoryManager:
             # Create a lock for thread safety (for session management, not database)
             self.lock = threading.Lock()
             
-            # Session management
-            self.current_session_id = None
-            self.session_start_time = None
+            # Thread-local session management (prevents concurrent threads colliding)
+            self._session_tls = threading.local()
             
             # Run database migration to add session support
             self._migrate_database()
@@ -195,75 +179,45 @@ class HistoryManager:
             raise
     
     def _fix_database_permissions(self):
-        """Attempt to fix database file permissions"""
+        """Attempt to fix database file permissions using restrictive owner-only ACLs."""
         try:
             logger.info(f"Attempting to fix permissions for {self.db_path}")
-            
-            # If file exists, try to fix its permissions
             if self.db_path.exists():
-                # Remove read-only attribute on Windows
-                if os.name == 'nt':
-                    try:
-                        import stat
-                        current_mode = self.db_path.stat().st_mode
-                        if current_mode & stat.S_IREAD and not current_mode & stat.S_IWRITE:
-                            # File is read-only, remove the read-only attribute
-                            os.chmod(str(self.db_path), stat.S_IREAD | stat.S_IWRITE)
-                            logger.info(f"Removed read-only attribute from {self.db_path}")
-                    except Exception as e:
-                        logger.warning(f"Failed to change file mode: {e}")
-                    
-                    # Try using icacls to set permissions
-                    try:
-                        import subprocess
-                        subprocess.run(['icacls', str(self.db_path), '/grant', 'Everyone:F'], check=False)
-                        logger.info("Set permissions using icacls")
-                    except Exception as e:
-                        logger.warning(f"icacls failed: {e}")
-                        
-                        # Try using cacls as a fallback
-                        try:
-                            subprocess.run(['cacls', str(self.db_path), '/e', '/g', 'Everyone:F'], check=False)
-                            logger.info("Set permissions using cacls")
-                        except Exception as e:
-                            logger.warning(f"cacls failed: {e}")
-                else:
-                    # Unix-like systems
-                    try:
-                        self.db_path.chmod(0o666)  # Read/write for all users
-                        logger.info("Set Unix permissions on database file")
-                    except Exception as e:
-                        logger.warning(f"Failed to set Unix permissions: {e}")
-            
-            # Also ensure the directory has proper permissions
+                enforce_private_permissions(self.db_path, is_dir=False)
+            enforce_private_permissions(self.data_dir, is_dir=True)
+
             try:
-                if os.name == 'nt':
-                    import subprocess
-                    subprocess.run(['icacls', str(self.data_dir), '/grant', 'Everyone:F'], check=False)
-                    logger.info(f"Set directory permissions using icacls on {self.data_dir}")
-                else:
-                    self.data_dir.chmod(0o777)  # Full permissions for directory
-                    logger.info(f"Set Unix permissions on directory {self.data_dir}")
-            except Exception as e:
-                logger.warning(f"Failed to set directory permissions: {e}")
-            
-            # Verify the file is now accessible by trying to open it
-            try:
-                with open(self.db_path, 'a+') as f:
-                    pass  # Just testing if we can open it
+                with open(self.db_path, 'a+'):
+                    pass
                 logger.info("Verified file is now writable")
                 return True
             except Exception as e:
                 logger.warning(f"File still not writable after permission fixes: {e}")
                 return False
-        
         except Exception as e:
             logger.error(f"Error fixing database permissions: {e}")
             return False
     
     def _migrate_database(self):
-        """Migrate database to add session support if needed"""
+        """Ensure history schema exists and migrate to add session support if needed"""
         try:
+            self.db_manager.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_name TEXT NOT NULL,
+                    original_path TEXT NOT NULL,
+                    new_path TEXT NOT NULL,
+                    file_size INTEGER,
+                    operation_type TEXT,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    status TEXT DEFAULT 'success',
+                    session_id TEXT
+                )
+                """,
+                fetch_mode='none'
+            )
+
             # Check if session_id column exists
             columns_result = self.db_manager.execute_query(
                 "PRAGMA table_info(history)",
@@ -305,6 +259,13 @@ class HistoryManager:
             )
             logger.info("Composite session+timestamp index ensured")
             
+            # Fix legacy failed records that defaulted to status='success'
+            self.db_manager.execute_query(
+                "UPDATE history SET status = 'failed' "
+                "WHERE status = 'success' AND new_path IN ('failed', 'failed_validation', 'failed_with_rollback')",
+                fetch_mode='none'
+            )
+
             # Auto-cleanup old history entries if enabled
             if CLEANUP_ON_STARTUP:
                 logger.info("Running automatic history cleanup on startup")
@@ -346,26 +307,46 @@ class HistoryManager:
             logger.error(f"Database migration failed: {e}")
             # Don't raise - old operations can still work without sessions
     
+    @property
+    def current_session_id(self):
+        return getattr(self._session_tls, 'session_id', None)
+
+    @current_session_id.setter
+    def current_session_id(self, value):
+        self._session_tls.session_id = value
+
+    @property
+    def session_start_time(self):
+        return getattr(self._session_tls, 'start_time', None)
+
+    @session_start_time.setter
+    def session_start_time(self, value):
+        self._session_tls.start_time = value
+
     def start_session(self):
-        """Start a new operation session"""
+        """Start a new thread-scoped operation session"""
         from datetime import datetime
-        self.current_session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.session_start_time = datetime.now()
-        logger.info(f"Started new session: {self.current_session_id}")
-        return self.current_session_id
+        sid = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        self._session_tls.session_id = sid
+        self._session_tls.start_time = datetime.now()
+        logger.info(f"Started new session: {sid}")
+        return sid
     
-    def end_session(self):
-        """End the current operation session"""
-        if self.current_session_id:
-            logger.info(f"Ended session: {self.current_session_id}")
+    def end_session(self, session_id=None):
+        """End the current (or specified) operation session"""
+        sid = session_id or self.current_session_id
+        if sid:
+            logger.info(f"Ended session: {sid}")
             # Optionally create session log file
-            self._create_session_log()
-            self.current_session_id = None
-            self.session_start_time = None
+            self._create_session_log(session_id=sid)
+            if sid == self.current_session_id:
+                self._session_tls.session_id = None
+                self._session_tls.start_time = None
     
-    def _create_session_log(self):
-        """Create a JSON log file for the current session"""
-        if not self.current_session_id:
+    def _create_session_log(self, session_id=None):
+        """Create a JSON log file for the session"""
+        sid = session_id or self.current_session_id
+        if not sid:
             return
         
         try:
@@ -373,16 +354,16 @@ class HistoryManager:
             from datetime import datetime
             
             # Get all operations from current session
-            operations = self.get_session_operations(self.current_session_id)
+            operations = self.get_session_operations(sid)
             
             if not operations:
                 return
             
             # Create log file
-            log_file = self.data_dir / f".sortify_session_{self.current_session_id}.json"
+            log_file = self.data_dir / f".sortify_session_{sid}.json"
             
             log_data = {
-                "session_id": self.current_session_id,
+                "session_id": sid,
                 "start_time": self.session_start_time.isoformat() if self.session_start_time else None,
                 "end_time": datetime.now().isoformat(),
                 "operation_count": len(operations),
@@ -434,7 +415,7 @@ class HistoryManager:
                     file_size, operation_type, timestamp, status
                 FROM history 
                 WHERE session_id = ?
-                ORDER BY timestamp ASC
+                ORDER BY timestamp ASC, id ASC
                 """,
                 params=(session_id,),
                 fetch_mode='all'
@@ -455,7 +436,7 @@ class HistoryManager:
         """
         try:
             result = self.db_manager.execute_query(
-                "SELECT file_name, original_path, new_path FROM history WHERE id = ? AND status = 'success'",
+                "SELECT file_name, original_path, new_path, operation_type FROM history WHERE id = ? AND status = 'success'",
                 params=(op_id,),
                 fetch_mode='one'
             )
@@ -463,7 +444,10 @@ class HistoryManager:
             if not result:
                 return False, f"Operation {op_id} not found or already undone"
             
-            file_name, original_path, new_path = result
+            file_name, original_path, new_path, operation_type = result
+
+            if operation_type not in ('move', 'rename'):
+                return False, f"Cannot undo operation of type '{operation_type}'"
             
             # Check if file exists at current location (new_path)
             if not os.path.exists(new_path):
@@ -501,7 +485,7 @@ class HistoryManager:
         """
         try:
             result = self.db_manager.execute_query(
-                "SELECT file_name, original_path, new_path FROM history WHERE id = ? AND status = 'undone'",
+                "SELECT file_name, original_path, new_path, operation_type FROM history WHERE id = ? AND status = 'undone'",
                 params=(op_id,),
                 fetch_mode='one'
             )
@@ -509,12 +493,18 @@ class HistoryManager:
             if not result:
                 return False, "Operation not found or not in undone state"
             
-            file_name, original_path, new_path = result
+            file_name, original_path, new_path, operation_type = result
+            if operation_type not in ('move', 'rename'):
+                return False, f"Cannot redo operation of type '{operation_type}'"
             
             # Check if file exists at original location
             if not os.path.exists(original_path):
                 logger.error(f"Redo failed: File not found at {original_path}")
                 return False, f"File not found at {original_path}"
+
+            if os.path.exists(new_path):
+                logger.error(f"Redo failed: Destination already occupied at {new_path}")
+                return False, f"Destination already occupied at {new_path}"
             
             try:
                 # Ensure new directory exists
@@ -522,8 +512,8 @@ class HistoryManager:
                 if new_dir:
                     os.makedirs(new_dir, exist_ok=True)
                 
-                # Move file back to new_path
-                os.rename(original_path, new_path)
+                # Move file back to new_path (cross-device safe)
+                shutil.move(original_path, new_path)
                 
                 # Update database status back to success
                 success = self.db_manager.execute_transaction([
@@ -561,8 +551,11 @@ class HistoryManager:
             if not operations:
                 return False, "No operations found in this session"
             
-            # Filter only successful operations that haven't been undone
-            operations_to_undo = [op for op in operations if op['status'] == 'success']
+            # Filter only successful movable operations that haven't been undone
+            operations_to_undo = [
+                op for op in operations
+                if op['status'] == 'success' and op.get('operation_type') in ('move', 'rename')
+            ]
             
             if not operations_to_undo:
                 return False, "No operations to undo in this session"
@@ -646,40 +639,6 @@ class HistoryManager:
             logger.error(f"Unexpected error undoing session: {e}")
             return False, f"Unexpected error undoing session: {str(e)}"
 
-    def add_history_entry(self, file_name, original_path, new_path, file_size=None, operation_type="move", status="success"):
-        """Add an entry to the history table"""
-        try:
-            with self.lock:
-                session_id = self.current_session_id
-            
-            # Use transaction for insert and return
-            def insert_callback(cursor):
-                cursor.execute(
-                    "INSERT INTO history (file_name, original_path, new_path, file_size, operation_type, status, session_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (file_name, original_path, new_path, file_size, operation_type, status, session_id)
-                )
-                return cursor.lastrowid
-            
-            result = self.db_manager.execute_with_retry(insert_callback)
-            return result
-        except sqlite3.Error as e:
-            logger.error(f"Database error in add_history_entry: {e}")
-            return None
-
-    def get_operations(self, limit=100, offset=0):
-        """Get recent operations from the database"""
-        try:
-            results = self.db_manager.execute_query(
-                "SELECT id, source, target, timestamp FROM operations ORDER BY timestamp DESC LIMIT ? OFFSET ?",
-                params=(limit, offset),
-                fetch_mode='all'
-            )
-            return results if results else []
-        except sqlite3.Error as e:
-            logging.error(f"Error getting operations: {str(e)}")
-            return []
-
     def get_history_entries(self, limit=100, offset=0):
         """Get recent history entries from the database"""
         try:
@@ -758,18 +717,6 @@ class HistoryManager:
             logging.error(f"Error getting history by path: {str(e)}")
             return []
 
-    def get_operation_count(self):
-        """Get the total number of operations"""
-        try:
-            result = self.db_manager.execute_query(
-                "SELECT COUNT(*) FROM operations",
-                fetch_mode='one'
-            )
-            return result[0] if result else 0
-        except sqlite3.Error as e:
-            logging.error(f"Error getting operation count: {str(e)}")
-            return 0
-
     def get_history_count(self):
         """Get the total number of history entries"""
         try:
@@ -782,19 +729,6 @@ class HistoryManager:
             logging.error(f"Error getting history count: {str(e)}")
             return 0
 
-    def delete_operation(self, operation_id):
-        """Delete an operation by ID"""
-        try:
-            self.db_manager.execute_query(
-                "DELETE FROM operations WHERE id = ?",
-                params=(operation_id,),
-                fetch_mode='none'
-            )
-            return True
-        except sqlite3.Error as e:
-            logging.error(f"Error deleting operation: {str(e)}")
-            return False
-
     def delete_history_entry(self, entry_id):
         """Delete a history entry by ID"""
         try:
@@ -806,15 +740,6 @@ class HistoryManager:
             return True
         except sqlite3.Error as e:
             logging.error(f"Error deleting history entry: {str(e)}")
-            return False
-
-    def clear_operations(self):
-        """Clear all operations from the database"""
-        try:
-            self.db_manager.execute_query("DELETE FROM operations", fetch_mode='none')
-            return True
-        except sqlite3.Error as e:
-            logging.error(f"Error clearing operations: {str(e)}")
             return False
 
     def clear_all_history(self):
@@ -841,25 +766,76 @@ class HistoryManager:
         if hasattr(self, 'db_manager'):
             try:
                 self.db_manager.close_all_connections()
-            except Exception as e:
-                logger.error(f"Error closing database connections: {e}")
+            except Exception:
+                pass
 
-    def log_operation(self, original_path, new_path, operation_type="move", metadata=None):
+    def log_operations_batch(self, operations, session_id=None):
+        """Insert a batch of history entries inside one SQLite transaction."""
+        if not operations:
+            return True
+        try:
+            default_sid = session_id
+            if default_sid is None:
+                with self.lock:
+                    default_sid = self.current_session_id
+
+            rows = []
+            for entry in operations:
+                orig = str(entry['original_path'])
+                new = str(entry['new_path'])
+                orig_p = Path(orig)
+                new_p = Path(new) if new not in ("failed", "failed_validation", "failed_with_rollback") else None
+                file_name = entry.get('file_name') or orig_p.name
+                file_size = entry.get('file_size')
+                if file_size is None:
+                    if orig_p.exists():
+                        file_size = orig_p.stat().st_size
+                    elif new_p and new_p.exists():
+                        file_size = new_p.stat().st_size
+                    else:
+                        file_size = 0
+                rows.append((
+                    file_name,
+                    orig,
+                    new,
+                    file_size,
+                    entry.get('operation_type', 'move'),
+                    entry.get('status', 'success'),
+                    entry.get('session_id', default_sid),
+                ))
+
+            return self.db_manager.execute_batch(
+                "INSERT INTO history (file_name, original_path, new_path, file_size, operation_type, status, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+        except Exception as e:
+            logging.error(f"Error logging batch operations: {e}")
+            return False
+
+    def log_operation(self, original_path, new_path, operation_type="move", metadata=None, status="success", session_id=None):
         """Log a file operation with metadata"""
         try:
             # Get file information
-            file_name = Path(original_path).name
-            file_size = Path(original_path).stat().st_size if Path(original_path).exists() else 0
+            orig_p = Path(original_path)
+            new_p = Path(new_path) if new_path not in ("failed", "failed_validation", "failed_with_rollback") else None
+            file_name = orig_p.name
+            if orig_p.exists():
+                file_size = orig_p.stat().st_size
+            elif new_p and new_p.exists():
+                file_size = new_p.stat().st_size
+            else:
+                file_size = 0
 
-            # Get session_id under lock
-            with self.lock:
-                session_id = self.current_session_id
+            # Get session_id under lock if not explicitly supplied
+            if session_id is None:
+                with self.lock:
+                    session_id = self.current_session_id
             
             # Execute insert query
             success = self.db_manager.execute_transaction([
                 (
-                    "INSERT INTO history (file_name, original_path, new_path, file_size, operation_type, session_id) VALUES (?, ?, ?, ?, ?, ?)",
-                    (file_name, original_path, new_path, file_size, operation_type, session_id)
+                    "INSERT INTO history (file_name, original_path, new_path, file_size, operation_type, status, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (file_name, original_path, new_path, file_size, operation_type, status, session_id)
                 )
             ])
             return success
@@ -873,50 +849,7 @@ class HistoryManager:
             operations = self.get_operations_with_id(limit=1)
             if not operations:
                 return False, "No operations to undo"
-                
-            operation = operations[0]
-            source = operation['source']
-            target = operation['target']
-            op_id = operation['id']
-            
-            # Check if the file exists at the target location
-            if not os.path.exists(target):
-                return False, (
-                    f"Cannot undo: File no longer exists at {target}.\n"
-                    f"The file may have been manually moved or deleted.\n"
-                    f"Expected location: {target}\n"
-                    f"Original location: {source}"
-                )
-            
-            # Check if the source path is already occupied
-            if os.path.exists(source):
-                return False, (
-                    f"Cannot undo: Original location is already occupied.\n"
-                    f"A file already exists at: {source}\n"
-                    f"This may be a different file that was created after the original move.\n"
-                    f"Current file location: {target}\n"
-                    f"Please manually verify and move the file if needed."
-                )
-                
-            # Try to move the file back to its original location
-            try:
-                # Ensure the directory exists
-                os.makedirs(os.path.dirname(source), exist_ok=True)
-                
-                # Move the file back
-                shutil.move(target, source)
-                
-                # Update the operation status
-                success = self.db_manager.execute_transaction([
-                    ("UPDATE history SET status = 'undone' WHERE id = ?", (op_id,))
-                ])
-                
-                if success:
-                    return True, f"Successfully moved {os.path.basename(target)} back to {source}"
-                else:
-                    return False, "Failed to update database"
-            except Exception as e:
-                return False, f"Error during undo: {e}"
+            return self.undo_operation_by_id(operations[0]['id'])
         except Exception as e:
             return False, f"Error retrieving operation: {e}"
             
@@ -924,13 +857,16 @@ class HistoryManager:
         """Undo a specific file operation by ID"""
         try:
             result = self.db_manager.execute_query(
-                "SELECT file_name, original_path, new_path FROM history WHERE id = ? AND status = 'success'",
+                "SELECT file_name, original_path, new_path, operation_type FROM history WHERE id = ? AND status = 'success'",
                 params=(op_id,),
                 fetch_mode='one'
             )
             
             if result:
-                file_name, original_path, new_path = result
+                file_name, original_path, new_path, operation_type = result
+
+                if operation_type not in ('move', 'rename'):
+                    return False, f"Cannot undo operation of type '{operation_type}'"
                 
                 # Check if file exists at new_path before attempting undo
                 if not os.path.exists(new_path):
@@ -942,14 +878,25 @@ class HistoryManager:
                         f"Original location: {original_path}\n"
                         f"Please verify the file's current location and restore it manually if needed."
                     )
+
+                # Never overwrite an existing file at original_path
+                if os.path.exists(original_path):
+                    logger.warning(f"Cannot undo operation {op_id}: Destination occupied at {original_path}")
+                    return False, (
+                        f"Cannot undo: Original location is already occupied.\n"
+                        f"A file already exists at: {original_path}\n"
+                        f"Current file location: {new_path}\n"
+                        f"Please manually verify and move the file if needed."
+                    )
                 
                 try:
                     # Ensure original directory exists
                     original_dir = os.path.dirname(original_path)
-                    os.makedirs(original_dir, exist_ok=True)
+                    if original_dir:
+                        os.makedirs(original_dir, exist_ok=True)
                     
-                    # Move file back
-                    os.rename(new_path, original_path)
+                    # Move file back (cross-device safe)
+                    shutil.move(new_path, original_path)
                     
                     # Update database status
                     success = self.db_manager.execute_transaction([
@@ -960,6 +907,11 @@ class HistoryManager:
                         logger.info(f"Successfully undone operation {op_id}: {file_name}")
                         return True, f"Successfully moved {os.path.basename(new_path)} back to {original_path}"
                     else:
+                        # Best-effort restore filesystem consistency if DB update failed
+                        try:
+                            shutil.move(original_path, new_path)
+                        except Exception:
+                            pass
                         logger.error(f"Failed to update database after undo for operation {op_id}")
                         return False, "Failed to update database"
                 except Exception as e:
@@ -971,14 +923,141 @@ class HistoryManager:
             logger.error(f"Error in undo_operation_by_id: {e}")
             return False, f"Error during undo: {e}"
             
-    def get_operations_with_id(self, limit=10):
-        """Get recent operations with their IDs, default last 10"""
-        results = self.db_manager.execute_query(
-            'SELECT id, file_name, original_path, new_path, timestamp FROM history WHERE status = "success" ORDER BY timestamp DESC LIMIT ?',
-            params=(limit,),
-            fetch_mode='all'
-        )
-        return [{'id': row[0], 'file_name': row[1], 'source': row[2], 'target': row[3], 'timestamp': row[4]} for row in results] if results else []
+    def _get_operations_by_status(self, status, limit=100, offset=0, search_term=None):
+        """Return move/rename history entries filtered by status and optional search term."""
+        if search_term:
+            like = f"%{search_term}%"
+            results = self.db_manager.execute_query(
+                "SELECT id, file_name, original_path, new_path, timestamp FROM history "
+                "WHERE status = ? AND operation_type IN ('move', 'rename') "
+                "AND (file_name LIKE ? OR original_path LIKE ? OR new_path LIKE ?) "
+                "ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+                params=(status, like, like, like, limit, offset),
+                fetch_mode='all'
+            )
+        else:
+            results = self.db_manager.execute_query(
+                "SELECT id, file_name, original_path, new_path, timestamp FROM history "
+                "WHERE status = ? AND operation_type IN ('move', 'rename') "
+                "ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
+                params=(status, limit, offset),
+                fetch_mode='all'
+            )
+        return [
+            {'id': row[0], 'file_name': row[1], 'source': row[2], 'target': row[3], 'timestamp': row[4]}
+            for row in results
+        ] if results else []
+
+    def get_operations_with_id(self, limit=100, offset=0, search_term=None):
+        """Get recent undoable operations with their IDs (default last 100)."""
+        return self._get_operations_by_status('success', limit=limit, offset=offset, search_term=search_term)
+
+    def get_redoable_operations(self, limit=100, offset=0, search_term=None):
+        """Get undone move/rename operations eligible for Redo."""
+        return self._get_operations_by_status('undone', limit=limit, offset=offset, search_term=search_term)
+
+    def redo_operation_by_id(self, op_id):
+        """Public wrapper to redo an undone operation by history ID."""
+        return self._redo_operation_by_id(op_id)
+
+    def redo_last_operation(self):
+        """Redo the most recently undone file operation."""
+        try:
+            ops = self.get_redoable_operations(limit=1)
+            if not ops:
+                return False, "No undone operations to redo"
+            return self.redo_operation_by_id(ops[0]['id'])
+        except Exception as e:
+            return False, f"Error retrieving redoable operation: {e}"
+
+    def log_pending_intent(self, original_path, new_path, operation_type='move', session_id=None):
+        """Write a 'pending' crash-recovery intent record before moving or renaming a file."""
+        try:
+            orig_p = Path(original_path)
+            file_name = orig_p.name
+            file_size = orig_p.stat().st_size if orig_p.exists() else 0
+            if session_id is None:
+                with self.lock:
+                    session_id = self.current_session_id
+            row = self.db_manager.execute_query(
+                "INSERT INTO history (file_name, original_path, new_path, file_size, operation_type, status, session_id) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?) RETURNING id",
+                params=(file_name, str(original_path), str(new_path), file_size, operation_type, session_id),
+                fetch_mode='one',
+            )
+            return int(row[0]) if row else None
+        except Exception as e:
+            logger.error(f"Error logging pending intent: {e}")
+            return None
+
+    def commit_intent(self, intent_id, actual_new_path=None, status='success'):
+        """Finalize a pending intent row to 'success' or 'failed'."""
+        if intent_id is None:
+            return False
+        try:
+            if actual_new_path is not None:
+                return self.db_manager.execute_transaction([
+                    (
+                        "UPDATE history SET status = ?, new_path = ? WHERE id = ? AND status = 'pending'",
+                        (status, str(actual_new_path), int(intent_id)),
+                    )
+                ])
+            return self.db_manager.execute_transaction([
+                (
+                    "UPDATE history SET status = ? WHERE id = ? AND status = 'pending'",
+                    (status, int(intent_id)),
+                )
+            ])
+        except Exception as e:
+            logger.error(f"Error committing pending intent {intent_id}: {e}")
+            return False
+
+    def get_pending_intents(self, limit=200):
+        """Return unfinished 'pending' operations left behind by an interrupted run or crash."""
+        try:
+            results = self.db_manager.execute_query(
+                "SELECT id, file_name, original_path, new_path, operation_type, timestamp, session_id "
+                "FROM history WHERE status = 'pending' ORDER BY id ASC LIMIT ?",
+                params=(limit,),
+                fetch_mode='all',
+            )
+            return [
+                {
+                    'id': row[0],
+                    'file_name': row[1],
+                    'source': row[2],
+                    'target': row[3],
+                    'operation_type': row[4],
+                    'timestamp': row[5],
+                    'session_id': row[6],
+                }
+                for row in results
+            ] if results else []
+        except Exception as e:
+            logger.error(f"Error fetching pending intents: {e}")
+            return []
+
+    def recover_pending_intents(self):
+        """Reconcile pending intent rows against current filesystem state without overwriting files."""
+        summary = {'committed': [], 'aborted': [], 'unresolved': []}
+        for item in self.get_pending_intents():
+            op_id = item['id']
+            src_exists = os.path.exists(item['source'])
+            dst_exists = item['target'] not in ('failed', 'failed_validation', 'failed_with_rollback') and os.path.exists(item['target'])
+            if dst_exists and not src_exists:
+                if self.commit_intent(op_id, actual_new_path=item['target'], status='success'):
+                    summary['committed'].append(item)
+                else:
+                    summary['unresolved'].append(item)
+            elif src_exists and not dst_exists:
+                if self.commit_intent(op_id, actual_new_path='aborted_recovery', status='failed'):
+                    summary['aborted'].append(item)
+                else:
+                    summary['unresolved'].append(item)
+            else:
+                self.commit_intent(op_id, status='needs_review')
+                summary['unresolved'].append(item)
+        return summary
 
     def get_history(self, limit=10):
         """Get recent history entries, default last 10"""
@@ -1045,12 +1124,11 @@ class HistoryManager:
                 fetch_mode='none'
             )
             
-            # Vacuum database to reclaim space
+            # Reclaim freed pages incrementally without blocking VACUUM
             try:
-                self.db_manager.execute_query("VACUUM", fetch_mode='none')
-                logger.info("Database vacuumed to reclaim space")
+                self.db_manager.execute_query("PRAGMA incremental_vacuum(200)", fetch_mode='none')
             except Exception as vacuum_error:
-                logger.warning(f"Failed to vacuum database: {vacuum_error}")
+                logger.warning(f"Incremental vacuum skipped: {vacuum_error}")
             
             logger.info(f"Cleared {count_to_delete} history entries older than {days_old} days")
             return count_to_delete
@@ -1100,12 +1178,11 @@ class HistoryManager:
                 fetch_mode='none'
             )
             
-            # Vacuum database to reclaim space
+            # Reclaim freed pages incrementally without blocking VACUUM
             try:
-                self.db_manager.execute_query("VACUUM", fetch_mode='none')
-                logger.info("Database vacuumed to reclaim space")
+                self.db_manager.execute_query("PRAGMA incremental_vacuum(200)", fetch_mode='none')
             except Exception as vacuum_error:
-                logger.warning(f"Failed to vacuum database: {vacuum_error}")
+                logger.warning(f"Incremental vacuum skipped: {vacuum_error}")
             
             logger.info(f"Deleted {records_to_delete} oldest records to enforce limit of {max_records}")
             return records_to_delete

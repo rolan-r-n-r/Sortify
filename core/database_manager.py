@@ -52,8 +52,11 @@ class DatabaseManager:
                     check_same_thread=True  # Enforce thread safety
                 )
                 
-                # Enable foreign keys
+                # Enable foreign keys, WAL concurrency, and incremental vacuuming
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
                 
                 # Store connection in thread-local storage
                 self._local.connection = conn
@@ -119,6 +122,40 @@ class DatabaseManager:
         finally:
             cursor.close()
     
+    def execute_batch(
+        self,
+        query: str,
+        param_rows: List[Tuple],
+        max_retries: int = 3,
+        retry_delay: float = 0.1
+    ) -> bool:
+        """Execute a parameterized SQL statement across many rows in one transaction."""
+        if not param_rows:
+            return True
+
+        conn = self._get_thread_connection()
+        for attempt in range(max_retries):
+            try:
+                cursor = conn.cursor()
+                cursor.executemany(query, param_rows)
+                conn.commit()
+                cursor.close()
+                logger.debug(f"Batch completed successfully ({len(param_rows)} rows)")
+                return True
+            except sqlite3.OperationalError as e:
+                if "database is locked" in str(e).lower() and attempt < max_retries - 1:
+                    logger.warning(f"Database locked on batch, retry {attempt + 1}/{max_retries}")
+                    time.sleep(retry_delay)
+                    continue
+                logger.error(f"Batch execution failed: {e}")
+                conn.rollback()
+                return False
+            except sqlite3.Error as e:
+                logger.error(f"Batch execution error: {e}")
+                conn.rollback()
+                return False
+        return False
+
     def execute_transaction(
         self,
         operations: List[Tuple[str, Optional[Tuple]]],
@@ -237,23 +274,26 @@ class DatabaseManager:
     
     def close_all_connections(self):
         """Close all tracked connections (for cleanup)"""
+        current_tid = threading.get_ident()
         with self._lock:
             for thread_id, conn in list(self._connections.items()):
+                if thread_id != current_tid:
+                    # SQLite check_same_thread=True forbids closing from another thread;
+                    # drop tracking so worker thread connections close naturally when freed.
+                    continue
                 try:
                     conn.close()
-                    logger.debug(f"Closed connection for thread {thread_id}")
-                except Exception as e:
-                    logger.error(f"Error closing connection for thread {thread_id}: {e}")
-            
+                except Exception:
+                    pass
             self._connections.clear()
-        
+
         # Clear local connection
         if hasattr(self._local, 'connection'):
             self._local.connection = None
-    
+
     def __del__(self):
         """Cleanup on deletion"""
         try:
             self.close_all_connections()
-        except Exception as e:
-            logger.error(f"Error during DatabaseManager cleanup: {e}")
+        except Exception:
+            pass
