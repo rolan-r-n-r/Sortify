@@ -8,7 +8,7 @@ import logging
 
 # Import required modules for settings functionality
 from core.file_operations import FileOperations
-from core.watcher import FolderWatcher
+from core.watcher import FolderWatcher, MultiFolderWatcher
 from core.scheduler import SortScheduler
 from core.categorization import FileCategorizationAI
 from core.image_analyzer import ImageAnalyzer
@@ -16,6 +16,8 @@ from core.command_parser import CommandParser
 
 class SettingsWindow(QWidget):
     """Settings window for configuring Sortify features"""
+    settings_applied = pyqtSignal(dict)
+
     def __init__(self, file_ops, history_manager, parent=None, config_manager=None):
         super().__init__(parent)
         self.file_ops = file_ops
@@ -26,6 +28,10 @@ class SettingsWindow(QWidget):
         self.ai_classifier = None
         self.image_analyzer = None
         self.command_parser = None
+        self.categorizer = None
+        self.scheduled_jobs = []
+        self.custom_rules = []
+        self.watch_profiles = []
         
         self.setup_ui()
         self.load_settings()
@@ -48,18 +54,18 @@ class SettingsWindow(QWidget):
         self.auto_sort_tab = QWidget()
         self.schedule_tab = QWidget()
         self.ai_tab = QWidget()
-        self.commands_tab = QWidget()
+        self.rules_tab = QWidget()
         
         self.tabs.addTab(self.auto_sort_tab, "Auto Sort")
         self.tabs.addTab(self.schedule_tab, "Scheduled Sorting")
         self.tabs.addTab(self.ai_tab, "AI Categorization")
-        self.tabs.addTab(self.commands_tab, "Commands")
+        self.tabs.addTab(self.rules_tab, "Custom Rules")
         
         # Set up each tab
         self.setup_auto_sort_tab()
         self.setup_schedule_tab()
         self.setup_ai_tab()
-        self.setup_commands_tab()
+        self.setup_rules_tab()
         
         # Add tabs to main layout
         main_layout.addWidget(self.tabs)
@@ -115,8 +121,31 @@ class SettingsWindow(QWidget):
         
         options_layout.addWidget(self.recursive_watch)
         options_layout.addWidget(self.delay_sort)
-        
+
+        tmpl_row = QHBoxLayout()
+        tmpl_row.addWidget(QLabel("Destination Template:"))
+        self.dest_template_input = QLineEdit()
+        self.dest_template_input.setPlaceholderText("{Category} or {Category}/{Year}/{Month}")
+        tmpl_row.addWidget(self.dest_template_input, 1)
+        options_layout.addLayout(tmpl_row)
+
         layout.addWidget(options_group)
+
+        # Multi-folder Watch Profiles
+        profiles_group = QGroupBox("Additional Watch Profiles")
+        profiles_layout = QVBoxLayout(profiles_group)
+        self.watch_profiles_list = QListWidget()
+        self.watch_profiles_list.setMaximumHeight(90)
+        prof_btns = QHBoxLayout()
+        self.add_watch_profile_btn = QPushButton("Add Watch Profile")
+        self.remove_watch_profile_btn = QPushButton("Remove Profile")
+        self.add_watch_profile_btn.clicked.connect(lambda: self.add_watch_profile())
+        self.remove_watch_profile_btn.clicked.connect(self.remove_watch_profile)
+        prof_btns.addWidget(self.add_watch_profile_btn)
+        prof_btns.addWidget(self.remove_watch_profile_btn)
+        profiles_layout.addWidget(self.watch_profiles_list)
+        profiles_layout.addLayout(prof_btns)
+        layout.addWidget(profiles_group)
         
         # Status
         status_group = QGroupBox("Status")
@@ -232,7 +261,7 @@ class SettingsWindow(QWidget):
         
         model_path_layout = QHBoxLayout()
         self.model_path = QLineEdit()
-        self.model_path.setPlaceholderText("Path to trained model (ai_model.pkl)")
+        self.model_path.setPlaceholderText("Path to trained model (ai_model.json)")
         self.model_path.setReadOnly(True)
         self.model_path.setToolTip("Location where the trained model is saved")
         
@@ -289,7 +318,119 @@ class SettingsWindow(QWidget):
         image_layout.addWidget(self.image_categories)
         
         layout.addWidget(image_group)
+
+        self.enable_document_subsorting = QCheckBox(
+            "Enable Content-Aware Document Sub-Sorting (Invoices, Receipts, Contracts, Resumes, Recipes)"
+        )
+        self.enable_document_subsorting.setChecked(True)
+        layout.addWidget(self.enable_document_subsorting)
+
+        self.enable_ocr = QCheckBox(
+            "Enable Local OCR for Scanned Images (optional pytesseract + Tesseract binary)"
+        )
+        self.enable_ocr.setChecked(False)
+        layout.addWidget(self.enable_ocr)
         layout.addStretch()
+
+    def setup_rules_tab(self):
+        """Set up the priority custom rule builder tab."""
+        layout = QVBoxLayout(self.rules_tab)
+
+        form = QFormLayout()
+        self.rule_name_input = QLineEdit()
+        self.rule_name_input.setPlaceholderText("E.g., Quarterly Tax PDFs")
+        self.rule_priority_spin = QSpinBox()
+        self.rule_priority_spin.setRange(0, 1000)
+        self.rule_priority_spin.setValue(100)
+        self.rule_ext_input = QLineEdit()
+        self.rule_ext_input.setPlaceholderText(".pdf, .docx (optional)")
+        self.rule_pattern_input = QLineEdit()
+        self.rule_pattern_input.setPlaceholderText("Filename keywords or regex (optional)")
+        self.rule_regex_checkbox = QCheckBox("Use regular expression for pattern")
+        self.rule_keywords_input = QLineEdit()
+        self.rule_keywords_input.setPlaceholderText("Content keywords comma-separated (optional)")
+        self.rule_min_size_spin = QSpinBox()
+        self.rule_min_size_spin.setRange(0, 1048576)
+        self.rule_min_size_spin.setSuffix(" KB")
+        self.rule_category_input = QLineEdit()
+        self.rule_category_input.setPlaceholderText("Target category e.g. Finance/Taxes")
+
+        form.addRow("Rule Name:", self.rule_name_input)
+        form.addRow("Priority (high first):", self.rule_priority_spin)
+        form.addRow("Extensions:", self.rule_ext_input)
+        form.addRow("Filename Pattern:", self.rule_pattern_input)
+        form.addRow("", self.rule_regex_checkbox)
+        form.addRow("Content Keywords:", self.rule_keywords_input)
+        form.addRow("Minimum Size:", self.rule_min_size_spin)
+        form.addRow("Target Category:", self.rule_category_input)
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        self.add_rule_button = QPushButton("Add Rule")
+        self.remove_rule_button = QPushButton("Remove Selected Rule")
+        self.add_rule_button.clicked.connect(self.add_custom_rule)
+        self.remove_rule_button.clicked.connect(self.remove_custom_rule)
+        btn_row.addWidget(self.add_rule_button)
+        btn_row.addWidget(self.remove_rule_button)
+        layout.addLayout(btn_row)
+
+        self.custom_rules_list = QListWidget()
+        layout.addWidget(self.custom_rules_list)
+
+    @staticmethod
+    def _format_rule_text(rule: dict) -> str:
+        parts = [f"[P{rule.get('priority', 0)}] {rule.get('name', 'Rule')}"]
+        if rule.get('extension'):
+            parts.append(f"ext={rule['extension']}")
+        if rule.get('pattern'):
+            parts.append(f"pat={rule['pattern']}")
+        if rule.get('content_keywords'):
+            parts.append(f"kw={rule['content_keywords']}")
+        return f"{' | '.join(parts)} -> {rule.get('category', '')}"
+
+    def add_custom_rule(self):
+        """Add a priority categorization rule to the list and config."""
+        category = self.rule_category_input.text().strip()
+        if not category:
+            QMessageBox.warning(self, "Missing Category", "Please enter a target category.")
+            return
+        name = self.rule_name_input.text().strip() or f"Rule {len(self.custom_rules) + 1}"
+        rule = {
+            'name': name,
+            'priority': self.rule_priority_spin.value(),
+            'enabled': True,
+            'extension': self.rule_ext_input.text().strip(),
+            'pattern': self.rule_pattern_input.text().strip(),
+            'regex': self.rule_regex_checkbox.isChecked(),
+            'content_keywords': self.rule_keywords_input.text().strip(),
+            'min_size_kb': self.rule_min_size_spin.value(),
+            'category': category,
+        }
+        self.custom_rules.append(rule)
+        self.custom_rules.sort(key=lambda r: int(r.get('priority', 0)), reverse=True)
+        self.custom_rules_list.clear()
+        for r in self.custom_rules:
+            self.custom_rules_list.addItem(self._format_rule_text(r))
+        if self.config_manager:
+            self.config_manager.set('custom_rules', self.custom_rules)
+        if self.categorizer and self.config_manager:
+            self.categorizer.set_config_manager(self.config_manager)
+
+    def remove_custom_rule(self):
+        """Remove selected priority categorization rule."""
+        selected = self.custom_rules_list.selectedItems()
+        if not selected:
+            QMessageBox.warning(self, "No Selection", "Please select a rule to remove.")
+            return
+        rows = sorted((self.custom_rules_list.row(it) for it in selected), reverse=True)
+        for row in rows:
+            self.custom_rules_list.takeItem(row)
+            if 0 <= row < len(self.custom_rules):
+                self.custom_rules.pop(row)
+        if self.config_manager:
+            self.config_manager.set('custom_rules', self.custom_rules)
+        if self.categorizer and self.config_manager:
+            self.categorizer.set_config_manager(self.config_manager)
         
     def apply_styles(self):
         """
@@ -304,48 +445,6 @@ class SettingsWindow(QWidget):
         # Primary buttons are already set in setup_ui but let's ensure consistency
         # Find children and apply if needed, though they are set in other methods.
         pass
-        
-    def setup_commands_tab(self):
-        """Set up the natural language commands tab"""
-        layout = QVBoxLayout(self.commands_tab)
-        
-        # Enable commands
-        self.commands_enabled = QCheckBox("Enable Natural Language Commands")
-        layout.addWidget(self.commands_enabled)
-        
-        # Command input
-        command_group = QGroupBox("Command Input")
-        command_layout = QVBoxLayout(command_group)
-        
-        self.command_input = QLineEdit()
-        self.command_input.setPlaceholderText("Enter command (e.g., 'Move all PDFs to Archive folder')")
-        
-        self.execute_command_button = QPushButton("Execute Command")
-        self.execute_command_button.clicked.connect(self.execute_command)
-        
-        command_layout.addWidget(self.command_input)
-        command_layout.addWidget(self.execute_command_button)
-        
-        layout.addWidget(command_group)
-        
-        # Example commands
-        examples_group = QGroupBox("Example Commands")
-        examples_layout = QVBoxLayout(examples_group)
-        
-        examples = [
-            "Move all PDFs to Archive folder",
-            "Move all files older than 30 days to Archive folder",
-            "Organize Downloads folder by type",
-            "Organize Documents folder by type"
-        ]
-        
-        for example in examples:
-            example_button = QPushButton(example)
-            example_button.clicked.connect(lambda _, cmd=example: self.command_input.setText(cmd))
-            examples_layout.addWidget(example_button)
-        
-        layout.addWidget(examples_group)
-        layout.addStretch()
         
     def select_watch_folder(self):
         """Select folder to watch for auto-sorting"""
@@ -364,6 +463,31 @@ class SettingsWindow(QWidget):
             # Save the selected directory to config
             if self.config_manager:
                 self.config_manager.set_last_directory('watch', folder)
+
+    def add_watch_profile(self, folder=None):
+        """Add an additional watched folder profile."""
+        if not folder:
+            last_dir = self.config_manager.get_last_directory('watch') if self.config_manager else ''
+            folder = QFileDialog.getExistingDirectory(self, "Select Watch Profile Folder", last_dir)
+        if not folder:
+            return
+        prof = {
+            'path': str(folder),
+            'recursive': self.recursive_watch.isChecked(),
+            'delay_sort': self.delay_sort.isChecked(),
+            'enabled': True,
+        }
+        if not any(isinstance(p, dict) and p.get('path') == str(folder) for p in self.watch_profiles):
+            self.watch_profiles.append(prof)
+            self.watch_profiles_list.addItem(str(folder))
+
+    def remove_watch_profile(self):
+        """Remove selected additional watch profile."""
+        rows = sorted((self.watch_profiles_list.row(i) for i in self.watch_profiles_list.selectedItems()), reverse=True)
+        for row in rows:
+            self.watch_profiles_list.takeItem(row)
+            if 0 <= row < len(self.watch_profiles):
+                self.watch_profiles.pop(row)
             
     def select_schedule_folder(self):
         """Select folder for scheduled sorting"""
@@ -394,7 +518,7 @@ class SettingsWindow(QWidget):
             self,
             "Select Model File",
             last_dir,
-            "Model Files (*.pkl);;All Files (*.*)"
+            "Model Files (*.json);;All Files (*.*)"
         )
         if file_path:
             self.model_path.setText(file_path)
@@ -415,6 +539,17 @@ class SettingsWindow(QWidget):
             watch_folder = self.config_manager.get('watch_folder', '')
             if watch_folder:
                 self.watch_folder_path.setText(watch_folder)
+            self.recursive_watch.setChecked(self.config_manager.get('recursive_watch', True))
+            self.delay_sort.setChecked(self.config_manager.get('delay_sort', True))
+            self.dest_template_input.setText(
+                self.config_manager.get('destination_template', '{Category}') or '{Category}'
+            )
+            self.watch_profiles = list(self.config_manager.get('watch_profiles', []) or [])
+            self.watch_profiles_list.clear()
+            for prof in self.watch_profiles:
+                p_str = prof.get('path', '') if isinstance(prof, dict) else str(prof)
+                if p_str:
+                    self.watch_profiles_list.addItem(p_str)
             
             # Schedule tab
             self.schedule_enabled.setChecked(self.config_manager.get('schedule_enabled', False))
@@ -435,109 +570,225 @@ class SettingsWindow(QWidget):
             day = self.config_manager.get('schedule_day', 0)
             if 0 <= day < 7:
                 self.schedule_day.setCurrentIndex(day)
+
+            # Populate persisted scheduled jobs list
+            self.jobs_list.clear()
+            self.scheduled_jobs = list(self.config_manager.get('scheduled_jobs', []) or [])
+            for job_cfg in self.scheduled_jobs:
+                self.jobs_list.addItem(self._format_job_text(job_cfg))
             
             # AI tab
             self.ai_enabled.setChecked(self.config_manager.get('ai_enabled', False))
             model_path = self.config_manager.get('model_path', '')
             if model_path:
                 self.model_path.setText(model_path)
-            
-            # Commands tab
-            self.commands_enabled.setChecked(self.config_manager.get('commands_enabled', False))
+            self.enable_image_analysis.setChecked(self.config_manager.get('enable_image_analysis', True))
+            self.enable_document_subsorting.setChecked(
+                self.config_manager.get('enable_document_subsorting', True)
+            )
+            self.enable_ocr.setChecked(bool(self.config_manager.get('enable_ocr', False)))
+            self.custom_rules = list(self.config_manager.get('custom_rules', []) or [])
+            self.custom_rules.sort(key=lambda r: int(r.get('priority', 0)), reverse=True)
+            self.custom_rules_list.clear()
+            for r in self.custom_rules:
+                self.custom_rules_list.addItem(self._format_rule_text(r))
             
             logging.info("Loaded settings from config")
         except Exception as e:
             logging.error(f"Error loading settings: {e}")
             
+    def _ensure_file_ops_instance(self, extra_allowed_dirs=None):
+        """Ensure SettingsWindow has an initialized FileOperations instance."""
+        if self.file_ops is not None:
+            if extra_allowed_dirs:
+                for d in extra_allowed_dirs:
+                    if not d:
+                        continue
+                    try:
+                        resolved = Path(d).resolve()
+                        if resolved not in self.file_ops.allowed_dirs:
+                            self.file_ops.allowed_dirs.append(resolved)
+                    except Exception:
+                        pass
+            return self.file_ops
+
+        dest_base = ''
+        if self.config_manager:
+            dest_base = (
+                self.config_manager.get('default_destination_dir', '')
+                or self.config_manager.get_last_directory('destination')
+            )
+        if not dest_base:
+            dest_base = str(Path.home() / "Documents")
+
+        allowed = [d for d in (extra_allowed_dirs or []) if d]
+        self.file_ops = FileOperations(
+            base_path=dest_base,
+            folder_name="Organized Files",
+            allowed_dirs=allowed,
+            config_manager=self.config_manager,
+            history_manager=self.history_manager,
+            categorizer=self.categorizer,
+        )
+        return self.file_ops
+
+    def _emit_settings_applied(self):
+        self.settings_applied.emit({
+            'file_ops': self.file_ops,
+            'watcher': self.watcher,
+            'scheduler': self.scheduler,
+            'ai_classifier': self.ai_classifier,
+            'categorizer': self.categorizer,
+            'auto_sort_enabled': self.auto_sort_enabled.isChecked(),
+            'schedule_enabled': self.schedule_enabled.isChecked(),
+        })
+
     def save_settings(self):
-        """Save all settings to config and apply them"""
+        """Save all settings to config, apply them, and notify parent window"""
         try:
+            watch_folder = self.watch_folder_path.text()
+            schedule_folder = self.schedule_folder_path.text()
+
             # Save to ConfigManager
             if self.config_manager:
                 # Auto-sort settings
                 self.config_manager.set('auto_sort_enabled', self.auto_sort_enabled.isChecked())
-                self.config_manager.set('watch_folder', self.watch_folder_path.text())
+                self.config_manager.set('watch_folder', watch_folder)
+                self.config_manager.set('watch_profiles', self.watch_profiles)
+                self.config_manager.set('recursive_watch', self.recursive_watch.isChecked())
+                self.config_manager.set('delay_sort', self.delay_sort.isChecked())
+                tmpl = self.dest_template_input.text().strip() or '{Category}'
+                self.config_manager.set('destination_template', tmpl)
                 
                 # Schedule settings
                 self.config_manager.set('schedule_enabled', self.schedule_enabled.isChecked())
-                self.config_manager.set('schedule_folder', self.schedule_folder_path.text())
+                self.config_manager.set('schedule_folder', schedule_folder)
                 self.config_manager.set('schedule_type', self.schedule_type.currentText().lower())
                 
                 time = self.schedule_time.time()
                 self.config_manager.set('schedule_hour', time.hour())
                 self.config_manager.set('schedule_minute', time.minute())
                 self.config_manager.set('schedule_day', self.schedule_day.currentIndex())
+                self.config_manager.set('scheduled_jobs', self.scheduled_jobs)
                 
                 # AI settings
                 self.config_manager.set('ai_enabled', self.ai_enabled.isChecked())
                 self.config_manager.set('model_path', self.model_path.text())
-                
-                # Commands settings
-                self.config_manager.set('commands_enabled', self.commands_enabled.isChecked())
+                self.config_manager.set('enable_image_analysis', self.enable_image_analysis.isChecked())
+                self.config_manager.set(
+                    'enable_document_subsorting',
+                    self.enable_document_subsorting.isChecked(),
+                )
+                self.config_manager.set('enable_ocr', self.enable_ocr.isChecked())
+                self.config_manager.set('custom_rules', self.custom_rules)
                 
                 logging.info("Saved settings to config file")
-            
-            # Apply runtime changes (start/stop services)
+
+            if self.categorizer is None:
+                self.categorizer = FileCategorizationAI(
+                    nlp=None,
+                    config_manager=self.config_manager,
+                    image_analyzer=self.image_analyzer,
+                    ai_classifier=self.ai_classifier,
+                )
+            elif self.config_manager is not None:
+                self.categorizer.set_config_manager(self.config_manager)
+
+            if self.ai_classifier is not None:
+                self.ai_classifier.enable_ocr = self.enable_ocr.isChecked()
+
+            profile_dirs = [
+                p.get('path', '') for p in self.watch_profiles if isinstance(p, dict) and p.get('path')
+            ]
+            extra_dirs = [d for d in [watch_folder, schedule_folder, *profile_dirs] if d and Path(d).exists()]
+
             # Auto-sort tab settings
             if self.auto_sort_enabled.isChecked():
-                watch_folder = self.watch_folder_path.text()
+                active_profiles = []
                 if watch_folder and Path(watch_folder).exists():
-                    # Initialize file operations if needed
-                    if not hasattr(self, 'file_ops') or self.file_ops is None:
-                        self.file_ops = FileOperations()
-                    
-                    # Initialize categorizer if needed
-                    if not hasattr(self, 'categorizer') or self.categorizer is None:
-                        self.categorizer = FileCategorizationAI()
-                    
-                    # Configure and start the watcher
-                    if self.watcher:
-                        self.watcher.stop()  # Stop if already running
-                        self.watcher = FolderWatcher(watch_folder, self.file_ops, self.categorizer)
-                        self.watcher.start()
-                        logging.info(f"Started auto-sort watcher for {watch_folder}")
+                    active_profiles.append({
+                        'path': watch_folder,
+                        'recursive': self.recursive_watch.isChecked(),
+                        'delay_sort': self.delay_sort.isChecked(),
+                        'enabled': True,
+                    })
+                for p in self.watch_profiles:
+                    if isinstance(p, dict) and p.get('enabled', True) and p.get('path') and Path(p['path']).exists():
+                        active_profiles.append(p)
+                if active_profiles:
+                    self._ensure_file_ops_instance(extra_allowed_dirs=extra_dirs)
+                    if self.watcher and self.watcher.is_running():
+                        self.watcher.stop()
+                    if len(active_profiles) > 1:
+                        self.watcher = MultiFolderWatcher(
+                            active_profiles,
+                            self.file_ops,
+                            self.categorizer,
+                        )
+                    else:
+                        first_p = active_profiles[0]
+                        self.watcher = FolderWatcher(
+                            first_p['path'],
+                            self.file_ops,
+                            self.categorizer,
+                            recursive=bool(first_p.get('recursive', self.recursive_watch.isChecked())),
+                            delay_sort=bool(first_p.get('delay_sort', self.delay_sort.isChecked())),
+                        )
+                    self.watcher.start()
+                    self.watcher_status.setText(f"Watching folder: {Path(self.watcher.watch_path).name}")
+                    self.start_stop_watcher.setText("Stop Watcher")
+                    logging.info(f"Started auto-sort watcher for {len(active_profiles)} profile(s)")
             else:
-                # Stop the watcher if it's running
                 if self.watcher and self.watcher.is_running():
                     self.watcher.stop()
+                    self.watcher_status.setText("Watcher is not running")
+                    self.start_stop_watcher.setText("Start Watcher")
                     logging.info("Stopped auto-sort watcher")
             
             # Schedule tab settings
             if self.schedule_enabled.isChecked():
-                schedule_folder = self.schedule_folder_path.text()
                 if schedule_folder and Path(schedule_folder).exists():
-                    # Initialize scheduler if needed
+                    self._ensure_file_ops_instance(extra_allowed_dirs=extra_dirs)
                     if not self.scheduler:
                         self.scheduler = SortScheduler(self.file_ops, self.categorizer)
-                        self.scheduler.start()
-                    
-                    # Configure schedule
+                    else:
+                        self.scheduler.file_ops = self.file_ops
+                    self.scheduler.start()
+
                     schedule_type = self.schedule_type.currentText().lower()
-                    
-                    # Get time settings
-                    time = self.schedule_time.time()
-                    hour = time.hour()
-                    minute = time.minute()
-                    day = 0  # Default for weekly (Monday)
-                    if schedule_type == 'weekly':
-                        # Convert day name to number (0=Monday, 6=Sunday)
-                        day_name = self.schedule_day.currentText()
-                        days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-                        day = days.index(day_name)
-                    elif schedule_type == 'monthly':
-                        day = 1  # Default to first day of month
-                    
-                    # Add the job
-                    self.scheduler.add_job(
-                        schedule_folder,
-                        schedule_type,
-                        hour=hour,
-                        minute=minute,
-                        day=day
-                    )
-                    logging.info(f"Added {schedule_type} schedule for {schedule_folder}")
+                    time_val = self.schedule_time.time()
+                    hour = time_val.hour()
+                    minute = time_val.minute()
+                    day_index = self.schedule_day.currentIndex()
+                    day_of_week = day_index if schedule_type == 'weekly' else None
+                    day = 1
+
+                    jobs_to_register = self.scheduled_jobs or [{
+                        'name': f"schedule_{Path(schedule_folder).name}",
+                        'folder_path': schedule_folder,
+                        'trigger_type': schedule_type,
+                        'day_of_week': day_of_week,
+                        'hour': hour,
+                        'minute': minute,
+                        'day': day,
+                    }]
+                    for idx, job_cfg in enumerate(jobs_to_register):
+                        j_folder = job_cfg.get('folder_path', '')
+                        if not j_folder or not Path(j_folder).exists():
+                            continue
+                        j_name = job_cfg.get('name') or f"schedule_{idx}_{Path(j_folder).name}"
+                        self.scheduler.add_job(
+                            j_folder,
+                            name=j_name,
+                            trigger_type=job_cfg.get('trigger_type', 'daily'),
+                            day_of_week=job_cfg.get('day_of_week'),
+                            hour=job_cfg.get('hour', 0),
+                            minute=job_cfg.get('minute', 0),
+                            day=job_cfg.get('day', 1),
+                            replace=True,
+                        )
+                    logging.info(f"Scheduled sorting enabled for {schedule_folder}")
             else:
-                # Stop the scheduler if it's running
                 if self.scheduler:
                     self.scheduler.stop()
                     logging.info("Stopped scheduler")
@@ -546,20 +797,18 @@ class SettingsWindow(QWidget):
             if self.ai_enabled.isChecked():
                 model_path = self.model_path.text()
                 if model_path and Path(model_path).exists():
-                    # Configure AI classifier
                     try:
                         from core.ai_categorizer import AIFileClassifier
-                        self.ai_classifier = AIFileClassifier(model_path)
+                        self.ai_classifier = AIFileClassifier(
+                            model_path,
+                            enable_ocr=self.enable_ocr.isChecked(),
+                        )
+                        self.categorizer.set_ai_classifier(self.ai_classifier)
                         logging.info(f"Configured AI classifier with model: {model_path}")
                     except Exception as e:
                         logging.error(f"Error loading AI model: {e}")
             
-            # Commands tab settings
-            if self.commands_enabled.isChecked():
-                # Enable command parser
-                if self.command_parser:
-                    logging.info("Enabled natural language commands")
-            
+            self._emit_settings_applied()
             QMessageBox.information(self, "Settings Saved", "Settings have been saved successfully.")
             self.close()
             
@@ -567,9 +816,19 @@ class SettingsWindow(QWidget):
             logging.error(f"Error saving settings: {e}")
             QMessageBox.critical(self, "Error", f"Failed to save settings: {str(e)}")
 
+    def set_categorizer(self, categorizer):
+        """Set the shared FileCategorizationAI instance"""
+        self.categorizer = categorizer
+
     def set_watcher(self, watcher):
-        """Set the folder watcher instance"""
+        """Set the folder watcher instance and sync status label"""
         self.watcher = watcher
+        if watcher and watcher.is_running():
+            self.watcher_status.setText(f"Watching folder: {Path(watcher.watch_path).name}")
+            self.start_stop_watcher.setText("Stop Watcher")
+        else:
+            self.watcher_status.setText("Watcher is not running")
+            self.start_stop_watcher.setText("Start Watcher")
         
     def set_scheduler(self, scheduler):
         """Set the scheduler instance"""
@@ -587,34 +846,72 @@ class SettingsWindow(QWidget):
         """Set the command parser instance"""
         self.command_parser = parser
         
+    @staticmethod
+    def _format_job_text(job_cfg):
+        label = job_cfg.get('trigger_type', 'daily').capitalize()
+        hh = int(job_cfg.get('hour', 0))
+        mm = int(job_cfg.get('minute', 0))
+        text = f"{label} at {hh:02d}:{mm:02d}"
+        if job_cfg.get('trigger_type') == 'weekly':
+            days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            dow = int(job_cfg.get('day_of_week') or 0)
+            text += f" on {days[max(0, min(6, dow))]}"
+        text += f": {Path(job_cfg.get('folder_path', '')).name}"
+        return text
+
     def add_scheduled_job(self):
-        """Add a new scheduled job"""
+        """Add a new scheduled job and persist/register it."""
         folder = self.schedule_folder_path.text()
         if not folder:
             QMessageBox.warning(self, "Missing Folder", "Please select a folder to sort first.")
             return
-            
-        schedule_type = self.schedule_type.currentText()
-        time = self.schedule_time.time().toString("HH:mm")
-        day = self.schedule_day.currentText() if schedule_type != "Daily" else ""
-        
-        job_text = f"{schedule_type} at {time}"
-        if day:
-            job_text += f" on {day}"
-        job_text += f": {Path(folder).name}"
-        
-        self.jobs_list.addItem(job_text)
-        
+
+        schedule_type = self.schedule_type.currentText().lower()
+        t = self.schedule_time.time()
+        day_index = self.schedule_day.currentIndex() if schedule_type == 'weekly' else None
+        job_name = f"schedule_{len(self.scheduled_jobs)}_{Path(folder).name}_{schedule_type}"
+        job_cfg = {
+            'name': job_name,
+            'folder_path': folder,
+            'trigger_type': schedule_type,
+            'day_of_week': day_index,
+            'hour': t.hour(),
+            'minute': t.minute(),
+            'day': 1,
+        }
+        self.scheduled_jobs.append(job_cfg)
+        self.jobs_list.addItem(self._format_job_text(job_cfg))
+
+        if self.scheduler and self.schedule_enabled.isChecked():
+            self.scheduler.add_job(
+                folder,
+                name=job_name,
+                trigger_type=schedule_type,
+                day_of_week=day_index,
+                hour=t.hour(),
+                minute=t.minute(),
+                day=1,
+                replace=True,
+            )
+        if self.config_manager:
+            self.config_manager.set('scheduled_jobs', self.scheduled_jobs)
+
     def remove_scheduled_job(self):
-        """Remove the selected scheduled job"""
+        """Remove the selected scheduled job from UI, scheduler, and config."""
         selected_items = self.jobs_list.selectedItems()
         if not selected_items:
             QMessageBox.warning(self, "No Selection", "Please select a job to remove.")
             return
-            
-        for item in selected_items:
-            row = self.jobs_list.row(item)
+
+        rows = sorted((self.jobs_list.row(item) for item in selected_items), reverse=True)
+        for row in rows:
             self.jobs_list.takeItem(row)
+            if 0 <= row < len(self.scheduled_jobs):
+                removed = self.scheduled_jobs.pop(row)
+                if self.scheduler and removed.get('name'):
+                    self.scheduler.remove_job(removed['name'])
+        if self.config_manager:
+            self.config_manager.set('scheduled_jobs', self.scheduled_jobs)
             
     def train_ai_model(self):
         """Train a new AI model from a directory of categorized files (runs in background)"""
@@ -689,7 +986,7 @@ class SettingsWindow(QWidget):
             self.ai_classifier = classifier
             
             # Save the model
-            save_path = Path('data/ai_model.pkl')
+            save_path = Path('data/ai_model.json')
             save_path.parent.mkdir(exist_ok=True)
             self.ai_classifier.save_model(str(save_path))
             self.model_path.setText(str(save_path))
@@ -772,46 +1069,6 @@ class SettingsWindow(QWidget):
                 self._train_watchdog.stop()
                 self._train_watchdog = None
             
-    def execute_command(self):
-        """Execute a natural language command"""
-        command = self.command_input.text().strip()
-        if not command:
-            QMessageBox.warning(self, "Empty Command", "Please enter a command to execute.")
-            return
-            
-        try:
-            # Initialize command parser if needed
-            if not self.command_parser:
-                from core.command_parser import CommandParser
-                self.command_parser = CommandParser()
-                
-            # Check if the command is an organize command without a source folder
-            if "organize" in command.lower() and not any(folder in command.lower() for folder in ["downloads", "documents", "desktop", "pictures", "videos", "music"]):
-                QMessageBox.warning(self, "Command Error", 
-                                 "Please specify a source folder in your organize command.\n\nExample: 'Organize Downloads folder by type'")
-                return
-                
-            # Initialize file operations if needed
-            if not hasattr(self, 'file_ops') or self.file_ops is None:
-                self.file_ops = FileOperations()
-                
-            # Parse and execute the command
-            parsed_command = self.command_parser.parse_command(command)
-            success, message = self.command_parser.execute_command(parsed_command, self.file_ops)
-            
-            # Show result
-            if success:
-                QMessageBox.information(self, "Command Executed", 
-                                      f"Command executed successfully:\n{message}")
-            else:
-                QMessageBox.warning(self, "Command Error", 
-                                 f"Error executing command:\n{message}")
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Command Error", 
-                               f"Error executing command: {str(e)}")
-            logging.error(f"Error executing command: {e}")
-            
     def toggle_watcher(self):
         """Toggle the folder watcher on/off"""
         watch_folder = self.watch_folder_path.text()
@@ -827,27 +1084,33 @@ class SettingsWindow(QWidget):
         try:
             # Check if watcher is running
             if self.watcher and self.watcher.is_running():
-                # Stop the watcher
                 self.watcher.stop()
                 self.watcher_status.setText("Watcher is not running")
                 self.start_stop_watcher.setText("Start Watcher")
+                self._emit_settings_applied()
                 logging.info(f"Stopped watching folder: {watch_folder}")
             else:
-                # Initialize file operations if needed
-                if not hasattr(self, 'file_ops') or self.file_ops is None:
-                    self.file_ops = FileOperations()
-                    
-                # Initialize categorizer
-                from core.categorization import FileCategorizationAI
-                categorizer = FileCategorizationAI()
-                
-                # Create and start watcher
-                from core.watcher import FolderWatcher
-                self.watcher = FolderWatcher(watch_folder, self.file_ops, categorizer)
+                self._ensure_file_ops_instance(extra_allowed_dirs=[watch_folder])
+
+                if self.categorizer is None:
+                    self.categorizer = FileCategorizationAI(
+                        config_manager=self.config_manager,
+                        image_analyzer=self.image_analyzer,
+                        ai_classifier=self.ai_classifier,
+                    )
+
+                self.watcher = FolderWatcher(
+                    watch_folder,
+                    self.file_ops,
+                    self.categorizer,
+                    recursive=self.recursive_watch.isChecked(),
+                    delay_sort=self.delay_sort.isChecked(),
+                )
                 self.watcher.start()
-                
+
                 self.watcher_status.setText(f"Watching folder: {Path(watch_folder).name}")
                 self.start_stop_watcher.setText("Stop Watcher")
+                self._emit_settings_applied()
                 logging.info(f"Started watching folder: {watch_folder}")
                 
         except Exception as e:
