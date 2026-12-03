@@ -20,9 +20,10 @@ try:
     
     # Import ConfigManager directly
     import sys
+    import tempfile
     sys.path.insert(0, str(Path(__file__).parent))
     from core.config_manager import ConfigManager
-    
+    _tmp_cfg_dir = tempfile.TemporaryDirectory()
     print("   ✅ PASSED")
 except Exception as e:
     print(f"   ❌ FAILED: {e}")
@@ -33,7 +34,7 @@ except Exception as e:
 # Test 2: ConfigManager loads categories
 print("\n✓ Test 2: ConfigManager initialization...")
 try:
-    config_manager = ConfigManager()
+    config_manager = ConfigManager(config_file=Path(_tmp_cfg_dir.name) / "config.json")
     categories = config_manager.get_categories()
     print(f"   Loaded {len(categories)} main categories")
     print(f"   Categories: {', '.join(list(categories.keys())[:5])}...")

@@ -2,13 +2,14 @@ import os
 import json
 from pathlib import Path
 import logging
+from .paths import get_config_dir
 
 class ConfigManager:
     """Manages application configuration settings"""
     def __init__(self, config_file=None):
         # Default config file location
         if config_file is None:
-            self.config_file = Path(os.path.expanduser('~')) / '.sortify' / 'config.json'
+            self.config_file = get_config_dir() / 'config.json'
         else:
             self.config_file = Path(config_file)
             
@@ -21,18 +22,29 @@ class ConfigManager:
             'last_watch_directory': '',
             'last_schedule_directory': '',
             'last_destination_directory': '',
+            'default_destination_dir': '',
             'last_file_directory': '',
             'last_model_directory': '',
             'model_path': '',
+            'classifier_type': 'naive_bayes',
             'auto_sort_enabled': False,
             'watch_folder': '',
+            'watch_profiles': [],
+            'recursive_watch': True,
+            'delay_sort': True,
+            'destination_template': '{Category}',
             'schedule_enabled': False,
             'schedule_folder': '',
             'schedule_type': 'daily',
             'schedule_hour': 0,
             'schedule_minute': 0,
             'schedule_day': 0,
+            'scheduled_jobs': [],
             'ai_enabled': False,
+            'enable_image_analysis': True,
+            'enable_document_subsorting': True,
+            'enable_ocr': False,
+            'custom_rules': [],
             'commands_enabled': False
         }
         
