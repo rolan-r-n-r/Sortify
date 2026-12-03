@@ -1,29 +1,34 @@
 import os
+import json
 import shutil
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta
-from PyQt6.QtWidgets import QMessageBox
+from .paths import get_safety_dir, enforce_private_permissions
 
 logger = logging.getLogger('Sortify.SafetyManager')
 
 class SafetyManager:
     """Manages safety features for file operations including confirmations and backups"""
     
-    def __init__(self, data_dir=None, config=None):
+    def __init__(self, data_dir=None, config=None, confirm_callback=None):
         """
         Initialize SafetyManager
         
         Args:
             data_dir (Path): Directory for storing safety-related data
             config (dict): Configuration options for safety features
+            confirm_callback (callable, optional): Callback(operation_type, file_path, message, parent) -> bool
         """
-        self.data_dir = data_dir or Path.home() / '.sortify' / 'safety'
+        self.data_dir = Path(data_dir) if data_dir is not None else get_safety_dir()
         self.backup_dir = self.data_dir / 'backups'
+        self.quarantine_dir = self.data_dir / 'quarantine'
+        self.confirm_callback = confirm_callback
         
         # Create directories if they don't exist
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         
         # Default configuration
         self.config = {
@@ -80,17 +85,31 @@ class SafetyManager:
         }
         
         message = messages.get(operation_type, f"Are you sure you want to perform this operation on '{file_name}'?")
-        
-        # Show confirmation dialog
-        response = QMessageBox.question(
-            parent,
-            f"Confirm {operation_type.title()}",
-            message,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No  # Default to No for safety
+
+        if self.confirm_callback is not None:
+            return bool(self.confirm_callback(operation_type, file_path, message, parent))
+
+        if parent is not None:
+            # Optional lazy UI fallback only when an explicit GUI parent was supplied
+            try:
+                from PyQt6.QtWidgets import QMessageBox
+                response = QMessageBox.question(
+                    parent,
+                    f"Confirm {operation_type.title()}",
+                    message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No
+                )
+                return response == QMessageBox.StandardButton.Yes
+            except ImportError:
+                pass
+
+        logger.warning(
+            "Confirmation required for %s on '%s' but no confirm_callback or GUI parent is available; denying safely.",
+            operation_type,
+            file_name,
         )
-        
-        return response == QMessageBox.StandardButton.Yes
+        return False
     
     def create_backup(self, file_path):
         """
@@ -253,3 +272,107 @@ class SafetyManager:
     def get_config(self):
         """Get current safety configuration"""
         return self.config.copy()
+
+    @property
+    def _quarantine_manifest_path(self) -> Path:
+        return self.quarantine_dir / 'manifest.json'
+
+    def _load_quarantine_manifest(self) -> dict:
+        if not self._quarantine_manifest_path.exists():
+            return {}
+        try:
+            with open(self._quarantine_manifest_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"Failed to read quarantine manifest: {e}")
+            return {}
+
+    def _save_quarantine_manifest(self, manifest: dict) -> None:
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.quarantine_dir / f"manifest.{os.getpid()}.tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(tmp_path, self._quarantine_manifest_path)
+        enforce_private_permissions(self._quarantine_manifest_path, is_dir=False)
+
+    def quarantine_file(self, file_path, validator=None):
+        """Move a file safely to quarantine instead of permanently deleting it.
+
+        Args:
+            file_path (str or Path): File to quarantine.
+            validator (callable, optional): Optional path validator.
+
+        Returns:
+            Path: Quarantine destination path.
+        """
+        src = Path(file_path)
+        if src.is_symlink():
+            raise ValueError(f"Refusing to quarantine symbolic link: {src}")
+        if validator is not None:
+            src = Path(validator(src, must_exist=True, operation_type="delete"))
+        if not src.exists():
+            raise FileNotFoundError(f"Cannot quarantine missing file: {src}")
+
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        enforce_private_permissions(self.quarantine_dir, is_dir=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        candidate = self.quarantine_dir / f"{src.stem}_{timestamp}{src.suffix}"
+        counter = 1
+        while candidate.exists():
+            candidate = self.quarantine_dir / f"{src.stem}_{timestamp}_{counter}{src.suffix}"
+            counter += 1
+
+        resolved_src = src.resolve()
+        shutil.move(str(resolved_src), str(candidate))
+        enforce_private_permissions(candidate, is_dir=False)
+
+        manifest = self._load_quarantine_manifest()
+        manifest[candidate.name] = {
+            'original_path': str(resolved_src),
+            'quarantined_at': datetime.now().isoformat(),
+            'size_bytes': candidate.stat().st_size if candidate.exists() else 0,
+        }
+        self._save_quarantine_manifest(manifest)
+        logger.info(f"Quarantined '{resolved_src}' -> '{candidate}'")
+        return candidate
+
+    def list_quarantined_files(self) -> list:
+        """Return metadata dictionaries for all files currently in quarantine."""
+        manifest = self._load_quarantine_manifest()
+        items = []
+        if not self.quarantine_dir.exists():
+            return items
+        for entry in sorted(self.quarantine_dir.iterdir()):
+            if entry.is_file() and entry.name != 'manifest.json':
+                info = dict(manifest.get(entry.name, {}))
+                info['quarantine_path'] = str(entry)
+                info['filename'] = entry.name
+                items.append(info)
+        return items
+
+    def restore_from_quarantine(self, quarantine_path, target_path=None):
+        """Restore a quarantined file to target_path or its recorded original location."""
+        qpath = Path(quarantine_path)
+        if not qpath.exists():
+            raise FileNotFoundError(f"Quarantined file not found: {qpath}")
+
+        manifest = self._load_quarantine_manifest()
+        entry = manifest.get(qpath.name, {})
+        dest_str = str(target_path) if target_path is not None else entry.get('original_path')
+        if not dest_str:
+            raise ValueError(f"No original destination recorded for {qpath.name}")
+
+        dest = Path(dest_str)
+        if dest.exists():
+            raise FileExistsError(f"Destination already exists: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(qpath), str(dest))
+
+        if qpath.name in manifest:
+            del manifest[qpath.name]
+            self._save_quarantine_manifest(manifest)
+
+        logger.info(f"Restored quarantined file '{qpath}' -> '{dest}'")
+        return dest

@@ -7,8 +7,12 @@ Keep this module import-light (stdlib only) so it can be imported at the
 top of any module without triggering heavy optional dependencies.
 """
 
+import functools
 import logging
+import os
+import re
 from pathlib import Path
+from typing import Iterator, Optional
 
 # ---------------------------------------------------------------------------
 # Text-file extension set — single source of truth across the codebase.
@@ -130,3 +134,57 @@ def is_binary_file(file_path: Path, sample_size: int = 8192) -> bool:
     # 3. Non-printable character ratio.
     non_text = sum(1 for byte in chunk if byte not in _TEXT_CHARS)
     return (non_text / len(chunk)) > 0.30
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_filename_token_pattern(pattern: str) -> re.Pattern:
+    """Compile a boundary-aware regex for filename keyword/code matching."""
+    cleaned = pattern.strip().lower()
+    if not cleaned:
+        return re.compile(r'(?!x)x')
+    tokens = cleaned.split()
+    body = r'[_\-\s]+'.join(re.escape(tok) for tok in tokens)
+    left = r'(?:^|[^a-z])' if cleaned[0].isalpha() else ''
+    right = r'(?:$|[^a-z])' if cleaned[-1].isalpha() else ''
+    return re.compile(left + body + right)
+
+
+def matches_filename_patterns(file_name: str, patterns) -> bool:
+    """Return True if *file_name* stem matches any boundary-safe pattern."""
+    if not patterns:
+        return False
+    stem = Path(file_name).stem.lower()
+    return any(_compile_filename_token_pattern(p).search(stem) for p in patterns if p)
+
+
+def iter_files_scandir(
+    directory: Path,
+    recursive: bool = True,
+    max_files: Optional[int] = None,
+) -> Iterator[Path]:
+    """Stream non-symlink files inside *directory* via ``os.scandir``."""
+    count = 0
+    stack = [Path(directory)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                subdirs = []
+                for entry in it:
+                    if max_files is not None and count >= max_files:
+                        return
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            count += 1
+                            yield Path(entry.path)
+                        elif recursive and entry.is_dir(follow_symlinks=False):
+                            subdirs.append(Path(entry.path))
+                    except OSError:
+                        continue
+                # Preserve natural traversal order cleanly
+                if subdirs:
+                    stack.extend(reversed(subdirs))
+        except OSError:
+            continue

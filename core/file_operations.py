@@ -1,9 +1,10 @@
 import os
+import errno
 import shutil
+import tempfile
 from pathlib import Path
 from datetime import datetime
 from contextlib import contextmanager
-from PyQt6.QtWidgets import QMessageBox, QInputDialog, QFileDialog
 # NOTE: HistoryManager is intentionally NOT imported at module level.
 # It is injected via the `history_manager` parameter of __init__, or lazily
 # imported inside __init__ as a fallback.  This breaks the potential circular
@@ -153,6 +154,7 @@ class FileOperations:
         Returns:
             tuple: (base_path, folder_name) containing validated path and folder name, or (None, None) if failed
         """
+        from PyQt6.QtWidgets import QMessageBox, QInputDialog, QFileDialog
         for attempt in range(max_attempts):
             try:
                 # Step 1: Choose Location
@@ -292,7 +294,7 @@ class FileOperations:
         # If we've exhausted all attempts without returning
         return None, None
 
-    def __init__(self, base_path=None, folder_name=None, safety_config=None, dry_run=False, skip_confirmations=False, allowed_dirs=None, config_manager=None, history_manager=None):
+    def __init__(self, base_path=None, folder_name=None, safety_config=None, dry_run=False, skip_confirmations=False, allowed_dirs=None, config_manager=None, history_manager=None, confirm_callback=None, duplicate_confirm_callback=None, categorizer=None):
         """
         Initialize FileOperations with customizable base path and folder name
         
@@ -355,9 +357,12 @@ class FileOperations:
         if safety_config is None:
             safety_config = {}
         safety_config['skip_confirmations'] = skip_confirmations
-        self.safety = SafetyManager(config=safety_config)
-        self.session_active = False
-        self._session_depth = 0  # FL-012 FIX: Track session depth to detect misuse
+        self.safety = SafetyManager(config=safety_config, confirm_callback=confirm_callback)
+        self._duplicate_confirm_callback = duplicate_confirm_callback
+        self.config_manager = config_manager
+        self._categorizer = categorizer
+        self._categorizer_lock = threading.Lock()
+        self._session_tls = threading.local()
         
         # Initialize allowed directories for security validation
         self._initialize_allowed_directories(allowed_dirs)
@@ -425,8 +430,14 @@ class FileOperations:
             SecurityError: If path appears to be malicious
         """
         try:
-            # Convert to Path object and resolve (handles symlinks and ..)
-            path = Path(path).resolve()
+            raw_path = Path(path)
+            if raw_path.is_symlink():
+                raise ValueError(
+                    f"Cannot perform {operation_type} on symbolic link: {raw_path}"
+                )
+
+            # Convert to Path object and resolve (handles .. and parent OS links)
+            path = raw_path.resolve()
             
             # Check for system/protected files (starting with .)
             # Note: We no longer make exceptions for .txt or .pdf as those were security holes
@@ -435,33 +446,42 @@ class FileOperations:
                     f"Cannot perform {operation_type} on hidden/system files: {path.name}"
                 )
             
-            # Check if path is within allowed directories
-            is_allowed = False
-            for allowed_dir in self.allowed_dirs:
-                try:
-                    # Check if path is relative to allowed directory
-                    path.relative_to(allowed_dir)
-                    is_allowed = True
-                    break
-                except ValueError:
-                    # Not relative to this allowed directory, continue checking
-                    continue
-            
-            if not is_allowed:
+            # Check if path is within allowed directories (prefer deepest/most-specific match)
+            matching_dirs = [d for d in self.allowed_dirs if path.is_relative_to(d)]
+            if not matching_dirs:
                 raise ValueError(
                     f"Path outside allowed directories: {path}\n"
                     f"Allowed directories: {', '.join(str(d) for d in self.allowed_dirs[:2])}"
                 )
+            matched_allowed_dir = max(matching_dirs, key=lambda d: len(d.parts))
             
-            # FL-008 FIX: Check against sensitive directory blacklist
+            # FL-008 FIX: Check against sensitive directory blacklist (case-insensitive)
             # Even if path is within allowed directories, block access to sensitive subdirectories
-            path_parts = set(path.parts)
-            sensitive_found = path_parts.intersection(self.SENSITIVE_DIRS)
+            # and hidden dot-directories inside the allowed root.
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            home_dir = Path.home().resolve()
+            rel_parts = path.relative_to(matched_allowed_dir).parts
+            if path.is_relative_to(temp_root) and (
+                matched_allowed_dir != home_dir or home_dir.is_relative_to(temp_root)
+            ):
+                parts_to_check = rel_parts
+            else:
+                parts_to_check = path.parts
+
+            sensitive_lower = {s.lower() for s in self.SENSITIVE_DIRS}
+            sensitive_found = [p for p in parts_to_check if p.lower() in sensitive_lower]
             if sensitive_found:
                 raise ValueError(
-                    f"Access to sensitive directories is prohibited: {', '.join(sensitive_found)}\n"
+                    f"Access to sensitive directories is prohibited: {', '.join(sorted(set(sensitive_found)))}\n"
                     f"Cannot perform {operation_type} on path: {path}\n"
                     f"This is a security restriction to protect credentials and configuration files."
+                )
+
+            # Block hidden dot-directories beneath the matched allowed directory
+            hidden_dir_parts = [p for p in rel_parts[:-1] if p.startswith('.') and p not in ('.', '..')]
+            if hidden_dir_parts:
+                raise ValueError(
+                    f"Cannot perform {operation_type} inside hidden directory: {hidden_dir_parts[0]}"
                 )
             
             # Check for Windows system directories
@@ -480,6 +500,8 @@ class FileOperations:
             
             return path
             
+        except FileNotFoundError:
+            raise
         except (OSError, RuntimeError) as e:
             # Handle path resolution errors
             raise ValueError(f"Invalid path for {operation_type}: {path} - {str(e)}")
@@ -538,6 +560,22 @@ class FileOperations:
             return False
     
     
+    @property
+    def session_active(self) -> bool:
+        return bool(getattr(self._session_tls, 'active', False))
+
+    @session_active.setter
+    def session_active(self, value: bool) -> None:
+        self._session_tls.active = bool(value)
+
+    @property
+    def _session_depth(self) -> int:
+        return int(getattr(self._session_tls, 'depth', 0))
+
+    @_session_depth.setter
+    def _session_depth(self, value: int) -> None:
+        self._session_tls.depth = int(value)
+
     @contextmanager
     def operation_session(self):
         """
@@ -563,17 +601,19 @@ class FileOperations:
             )
         
         logger.debug("Starting operation session (context manager)")
-        self.history.start_session()
+        sid = self.history.start_session()
+        self._session_tls.session_id = sid
         self.session_active = True
         self._session_depth = 1
         
         try:
-            yield
+            yield sid
         finally:
             # Always finalize, even on exception
             if self.session_active:
                 logger.debug("Finalizing operation session (context manager)")
-                self.history.end_session()
+                self.history.end_session(getattr(self._session_tls, 'session_id', None))
+                self._session_tls.session_id = None
                 self.session_active = False
                 self._session_depth = 0
                 self.safety.cleanup_old_backups()
@@ -608,7 +648,8 @@ class FileOperations:
             return  # Don't start a new session, just track the depth
         
         logger.debug("Starting operation session (manual)")
-        self.history.start_session()
+        sid = self.history.start_session()
+        self._session_tls.session_id = sid
         self.session_active = True
         self._session_depth = 1
     
@@ -642,34 +683,215 @@ class FileOperations:
             return
         
         logger.debug("Finalizing operation session (manual)")
-        self.history.end_session()
+        self.history.end_session(getattr(self._session_tls, 'session_id', None))
+        self._session_tls.session_id = None
         self.session_active = False
         self._session_depth = 0
         # Clean up old backups if enabled
         self.safety.cleanup_old_backups()
 
 
-    def copy_file(self, source_path, category_path):
+    def _preview_unique_dest(self, dest_dir: Path, source_path: Path) -> Path:
+        """Compute a non-colliding destination path without writing to disk (for dry-run)."""
+        dest_path = dest_dir / source_path.name
+        planned = set()
+        if self.dry_run_manager:
+            planned = {op['destination'] for op in self.dry_run_manager.get_operations()}
+        counter = 0
+        while dest_path.exists() or str(dest_path) in planned:
+            counter += 1
+            dest_path = dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
+        return dest_path
+
+    def _reserve_unique_dest_file(self, dest_dir: Path, source_path: Path, max_retries: int = 1000) -> Path:
+        """Atomically reserve a unique non-existent destination file path using O_EXCL.
+
+        Prevents TOCTOU races and prevents shutil.move/copy2 from overwriting
+        existing files that have different content.
+        """
+        dest_path = dest_dir / source_path.name
+        for counter in range(max_retries):
+            candidate = (
+                dest_path if counter == 0
+                else dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
+            )
+            try:
+                fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                return candidate
+            except FileExistsError:
+                continue
+        raise RuntimeError(
+            f"Failed to reserve unique destination for '{source_path.name}' after {max_retries} attempts."
+        )
+
+    @staticmethod
+    def _check_disk_space(dest_dir: Path, required_bytes: int) -> None:
+        """Verify destination drive has enough free space for a copy/cross-device move."""
+        usage = shutil.disk_usage(str(dest_dir))
+        if usage.free < required_bytes:
+            raise OSError(
+                errno.ENOSPC,
+                f"Not enough disk space (need {required_bytes} bytes, {usage.free} available)"
+            )
+
+    def _safe_copy_file(self, source_path: Path, dest_dir: Path) -> Path:
+        """Copy source_path into dest_dir without ever overwriting an existing file."""
+        source_size = source_path.stat().st_size
+        self._check_disk_space(dest_dir, source_size)
+        if source_path.is_dir():
+            dest_path = dest_dir / source_path.name
+            counter = 0
+            while dest_path.exists():
+                counter += 1
+                dest_path = dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
+            shutil.copytree(str(source_path), str(dest_path))
+            return dest_path
+
+        dest_path = self._reserve_unique_dest_file(dest_dir, source_path)
+        try:
+            shutil.copy2(str(source_path), str(dest_path))
+            return dest_path
+        except Exception:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _safe_move_file(self, source_path: Path, dest_dir: Path) -> Path:
+        """Move source_path into dest_dir without ever overwriting an existing file."""
+        if source_path.is_dir():
+            dest_path = dest_dir / source_path.name
+            counter = 0
+            while dest_path.exists():
+                counter += 1
+                dest_path = dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
+            shutil.move(str(source_path), str(dest_path))
+            return dest_path
+
+        source_stat = source_path.stat()
+        dest_stat = dest_dir.stat()
+        dest_path = self._reserve_unique_dest_file(dest_dir, source_path)
+        try:
+            if source_stat.st_dev == dest_stat.st_dev:
+                try:
+                    os.replace(str(source_path), str(dest_path))
+                    return dest_path
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+            # Cross-device move: verify space, copy into reserved target, verify size, then unlink source
+            self._check_disk_space(dest_dir, source_stat.st_size)
+            shutil.copy2(str(source_path), str(dest_path))
+            if not dest_path.exists() or dest_path.stat().st_size != source_stat.st_size:
+                raise OSError("Cross-device move verification failed: destination size mismatch")
+            source_path.unlink()
+            return dest_path
+        except Exception:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _render_destination_category(self, category_path: str, source_path: Path = None) -> str:
+        """Apply optional destination_template (e.g. '{Category}/{Year}/{Month}') safely."""
+        if not category_path or not self.config_manager:
+            return category_path
+
+        cat_str = str(category_path).strip()
+        if Path(cat_str).is_absolute() or cat_str.startswith(('/', '\\')):
+            return cat_str
+
+        template = str(self.config_manager.get('destination_template', '{Category}') or '{Category}').strip()
+        if not template or template == '{Category}':
+            return cat_str
+
+        try:
+            ts = source_path.stat().st_mtime if source_path and Path(source_path).exists() else None
+            dt = datetime.fromtimestamp(ts) if ts else datetime.now()
+        except OSError:
+            dt = datetime.now()
+
+        ext = Path(source_path).suffix.lstrip('.').lower() if source_path else ''
+        replacements = {
+            '{Category}': cat_str,
+            '{Year}': dt.strftime('%Y'),
+            '{Month}': dt.strftime('%m'),
+            '{Day}': dt.strftime('%d'),
+            '{Extension}': ext or 'other',
+        }
+        rendered = template
+        for token, val in replacements.items():
+            rendered = rendered.replace(token, val)
+
+        rendered = rendered.replace('\\', '/').strip('/')
+        if not rendered or '\x00' in rendered:
+            return cat_str
+        parts = [part.strip() for part in rendered.split('/') if part.strip()]
+        if any(part in {'.', '..'} for part in parts):
+            raise ValueError(f"Unsafe path component in rendered destination template: {rendered}")
+        return '/'.join(parts)
+
+    def _resolve_category_dest_dir(self, category_path: str, operation_type: str = "operation", allow_absolute: bool = False) -> Path:
+        """Resolve and security-validate a destination directory from category_path."""
+        if not category_path or not str(category_path).strip():
+            raise ValueError("Destination category path cannot be empty")
+
+        cat_str = str(category_path).strip()
+        if '\x00' in cat_str:
+            raise ValueError("Invalid null byte in destination path")
+
+        cat_path = Path(cat_str)
+        base_resolved = self.base_dir.resolve()
+
+        if cat_path.is_absolute() or cat_str.startswith(('/', '\\')):
+            if not allow_absolute:
+                raise ValueError(
+                    f"Destination path must be relative to organization folder: {category_path}"
+                )
+            dest_dir = self._validate_path(cat_path, must_exist=False, operation_type=operation_type)
+            return dest_dir
+
+        if '..' in cat_path.parts:
+            raise ValueError(f"Path traversal ('..') is not allowed in destination: {category_path}")
+
+        dest_dir = (base_resolved / cat_path).resolve()
+        if not dest_dir.is_relative_to(base_resolved):
+            raise ValueError(
+                f"Destination path escapes organization folder: {category_path}"
+            )
+        return self._validate_path(dest_dir, must_exist=False, operation_type=operation_type)
+
+    def copy_file(self, source_path, category_path, allow_absolute_dest=False):
         """Copy file to appropriate category folder
         
         Args:
             source_path (str or Path): Path to the source file
             category_path (str): Category path in format 'category/subcategory'
+            allow_absolute_dest (bool): Allow validated absolute destination path (for NL commands)
             
         Returns:
             Path: Destination path where the file was copied (or would be copied in dry-run mode)
         """
+        source_path = Path(source_path)
+        dest_dir = self.base_dir
         try:
             # SECURITY: Validate source path
             source_path = self._validate_path(source_path, must_exist=True, operation_type="copy")
 
-            # Parse the category path
-            if '/' in category_path:
-                category, subcategory = category_path.split('/')
-                dest_dir = self.base_dir / category / subcategory
-            else:
-                # If no subcategory is specified, use the category as the destination directory
-                dest_dir = self.base_dir / category_path
+            # SECURITY: Validate destination directory
+            rendered_category = (
+                category_path
+                if allow_absolute_dest
+                else self._render_destination_category(category_path, source_path)
+            )
+            dest_dir = self._resolve_category_dest_dir(
+                rendered_category,
+                operation_type="copy",
+                allow_absolute=allow_absolute_dest,
+            )
                 
             dest_path = dest_dir / source_path.name
             
@@ -694,48 +916,37 @@ class FileOperations:
                             str(source_path), 
                             str(dest_path), 
                             operation_type="skip_duplicate_copy",
-                            metadata={'reason': 'identical_content'}
+                            metadata={'reason': 'identical_content'},
+                            status="skipped"
                         )
                     return dest_path  # Return existing path
             
             # DRY-RUN MODE: Only record the operation, don't execute
             if self.dry_run:
+                dest_path = self._preview_unique_dest(dest_dir, source_path)
                 self.dry_run_manager.add_operation('copy', source_path, dest_path, category_path)
                 return dest_path
             
-            # NORMAL MODE: Execute the operation with retry loop to handle race conditions
+            # NORMAL MODE: Execute the operation with atomic non-overwriting destination reservation
             dest_dir.mkdir(parents=True, exist_ok=True)
-            
-            # FL-009 FIX: Use try/except with retry loop to handle race conditions
-            # Instead of checking exists() then copying, we attempt the copy and handle
-            # FileExistsError by retrying with an incremented counter
-            max_retries = 1000  # Safety limit to prevent infinite loops
-            counter = 0
-            
-            for attempt in range(max_retries):
-                try:
-                    # Attempt to copy the file
-                    shutil.copy2(str(source_path), str(dest_path))
-                    self.history.log_operation(str(source_path), str(dest_path), operation_type="copy")
-                    return dest_path
-                except FileExistsError:
-                    # File was created by another thread between our check and copy
-                    # Increment counter and try with a new name
-                    counter += 1
-                    dest_path = dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
-            
-            # If we've exhausted all retries, raise an error
-            raise RuntimeError(
-                f"Failed to copy '{source_path.name}' after {max_retries} attempts. "
-                f"This may indicate a severe concurrency issue or filesystem problem."
+            dest_path = self._safe_copy_file(source_path, dest_dir)
+            self.history.log_operation(str(source_path), str(dest_path), operation_type="copy")
+            return dest_path
+        except FileNotFoundError as e:
+            error_msg = (
+                f"Source file not found: '{source_path}'.\n\n"
+                f"The file may have been moved or deleted."
             )
+            if not self.dry_run:
+                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg}, status="failed")
+            raise FileNotFoundError(error_msg) from e
         except PermissionError as e:
             error_msg = (
                 f"Permission denied when copying '{source_path.name}' to '{dest_dir}'.\n\n"
                 f"Try running the application as administrator or choose a different destination."
             )
             if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg})
+                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg}, status="failed")
             raise PermissionError(error_msg) from e
         except OSError as e:
             # Handle specific OS errors with helpful messages
@@ -757,16 +968,10 @@ class FileOperations:
             else:
                 error_msg = f"OS error copying '{source_path.name}' to '{dest_dir}': {e}"
             if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg})
+                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg}, status="failed")
             raise OSError(error_msg) from e
-        except FileNotFoundError as e:
-            error_msg = (
-                f"Source file not found: '{source_path}'.\n\n"
-                f"The file may have been moved or deleted."
-            )
-            if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg})
-            raise FileNotFoundError(error_msg) from e
+        except ValueError:
+            raise
         except Exception as e:
             # Catch-all for unexpected errors
             error_msg = (
@@ -774,10 +979,10 @@ class FileOperations:
                 f"Please check file permissions and try again."
             )
             if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg})
+                self.history.log_operation(str(source_path), "failed", operation_type="copy", metadata={'error': error_msg}, status="failed")
             raise RuntimeError(error_msg) from e
 
-    def move_file(self, source_path, category_path, parent=None, skip_confirmation=False):
+    def move_file(self, source_path, category_path, parent=None, skip_confirmation=False, allow_absolute_dest=False):
         """Move file to appropriate category folder with optional safety confirmation
         
         Args:
@@ -785,21 +990,44 @@ class FileOperations:
             category_path (str): Category path in format 'category/subcategory'
             parent (QWidget, optional): Parent widget for confirmation dialog
             skip_confirmation (bool): Skip safety confirmation if True
+            allow_absolute_dest (bool): Allow validated absolute destination path (for NL commands)
             
         Returns:
             Path: Destination path where the file was moved (or would be moved in dry-run mode)
         """
+        source_path = Path(source_path)
+        dest_dir = self.base_dir
+        intent_id = None
+
+        def _record_move_failure(err_msg: str):
+            if self.dry_run:
+                return
+            if intent_id is not None:
+                self.history.commit_intent(intent_id, actual_new_path="failed", status="failed")
+            else:
+                self.history.log_operation(
+                    str(source_path),
+                    "failed",
+                    operation_type="move",
+                    metadata={'error': err_msg},
+                    status="failed",
+                )
+
         try:
             # SECURITY: Validate source path
             source_path = self._validate_path(source_path, must_exist=True, operation_type="move")
             
-            # Parse the category path
-            if '/' in category_path:
-                category, subcategory = category_path.split('/')
-                dest_dir = self.base_dir / category / subcategory
-            else:
-                # If no subcategory is specified, use the category as the destination directory
-                dest_dir = self.base_dir / category_path
+            # SECURITY: Validate destination directory
+            rendered_category = (
+                category_path
+                if allow_absolute_dest
+                else self._render_destination_category(category_path, source_path)
+            )
+            dest_dir = self._resolve_category_dest_dir(
+                rendered_category,
+                operation_type="move",
+                allow_absolute=allow_absolute_dest,
+            )
                 
             dest_path = dest_dir / source_path.name
             
@@ -818,32 +1046,38 @@ class FileOperations:
                 dest_hash = self._duplicate_finder.calculate_file_hash(dest_path)
                 
                 if source_hash and dest_hash and source_hash == dest_hash:
-                    # True duplicate - ask user if they want to skip
-                    if not parent:
-                        # No parent widget, skip silently in batch operations
-                        return None
-                    
-                    response = QMessageBox.question(
-                        parent,
-                        "Duplicate File",
-                        f"File '{dest_path.name}' already exists and is identical.\n\nSkip this file?",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.Yes
-                    )
-                    
-                    if response == QMessageBox.StandardButton.Yes:
-                        # Log as skipped
+                    # True duplicate - ask callback/UI or skip cleanly
+                    should_skip = True
+                    if self._duplicate_confirm_callback is not None:
+                        should_skip = bool(self._duplicate_confirm_callback(source_path, dest_path, parent))
+                    elif parent is not None:
+                        try:
+                            from PyQt6.QtWidgets import QMessageBox
+                            response = QMessageBox.question(
+                                parent,
+                                "Duplicate File",
+                                f"File '{dest_path.name}' already exists and is identical.\n\nSkip this file?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.Yes
+                            )
+                            should_skip = (response == QMessageBox.StandardButton.Yes)
+                        except ImportError:
+                            should_skip = True
+
+                    if should_skip:
                         if not self.dry_run:
                             self.history.log_operation(
-                                str(source_path), 
-                                str(dest_path), 
+                                str(source_path),
+                                str(dest_path),
                                 operation_type="skip_duplicate",
-                                metadata={'reason': 'identical_content'}
+                                metadata={'reason': 'identical_content'},
+                                status="skipped"
                             )
                         return None  # Skip the file
             
             # DRY-RUN MODE: Only record the operation, don't execute
             if self.dry_run:
+                dest_path = self._preview_unique_dest(dest_dir, source_path)
                 self.dry_run_manager.add_operation('move', source_path, dest_path, category_path)
                 return dest_path
             
@@ -859,29 +1093,27 @@ class FileOperations:
             # Create destination directory
             dest_dir.mkdir(parents=True, exist_ok=True)
 
-            # FL-009 FIX: Use try/except with retry loop to handle race conditions
-            # Instead of checking exists() then moving, we attempt the move and handle
-            # FileExistsError by retrying with an incremented counter
-            max_retries = 1000  # Safety limit to prevent infinite loops
-            counter = 0
-            
-            for attempt in range(max_retries):
-                try:
-                    # Attempt to move the file
-                    shutil.move(str(source_path), str(dest_path))
-                    self.history.log_operation(str(source_path), str(dest_path), operation_type="move")
-                    return dest_path
-                except FileExistsError:
-                    # File was created by another thread between our check and move
-                    # Increment counter and try with a new name
-                    counter += 1
-                    dest_path = dest_dir / f"{source_path.stem}_{counter}{source_path.suffix}"
-            
-            # If we've exhausted all retries, raise an error
-            raise RuntimeError(
-                f"Failed to move '{source_path.name}' after {max_retries} attempts. "
-                f"This may indicate a severe concurrency issue or filesystem problem."
+            # Log crash-recovery pending intent before mutating filesystem
+            intent_id = self.history.log_pending_intent(
+                str(source_path),
+                str(dest_dir / source_path.name),
+                operation_type="move",
             )
+
+            # Execute non-overwriting move
+            dest_path = self._safe_move_file(source_path, dest_dir)
+            if intent_id is not None:
+                self.history.commit_intent(intent_id, actual_new_path=str(dest_path), status="success")
+            else:
+                self.history.log_operation(str(source_path), str(dest_path), operation_type="move")
+            return dest_path
+        except FileNotFoundError as e:
+            error_msg = (
+                f"Source file not found: '{source_path}'.\n\n"
+                f"The file may have been moved or deleted by another program."
+            )
+            _record_move_failure(error_msg)
+            raise FileNotFoundError(error_msg) from e
         except PermissionError as e:
             error_msg = (
                 f"Permission denied when moving '{source_path.name}' to '{dest_dir}'.\n\n"
@@ -890,55 +1122,37 @@ class FileOperations:
                 f"• You don't have permission to modify the source or destination\n\n"
                 f"Try closing programs using this file or running as administrator."
             )
-            if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="move", metadata={'error': error_msg})
+            _record_move_failure(error_msg)
             raise PermissionError(error_msg) from e
         except OSError as e:
             # Handle specific OS errors with helpful messages
-            if "disk full" in str(e).lower() or "no space" in str(e).lower():
+            if "disk full" in str(e).lower() or "no space" in str(e).lower() or e.errno == errno.ENOSPC:
                 error_msg = (
                     f"Not enough disk space to move '{source_path.name}'.\n\n"
                     f"Free up some space on the destination drive."
                 )
-            elif "file name too long" in str(e).lower():
+            elif "file name too long" in str(e).lower() or e.errno == errno.ENAMETOOLONG:
                 error_msg = (
                     f"File name too long when moving '{source_path.name}'.\n\n"
                     f"Try shortening the file name or choosing a different destination path."
                 )
-            elif "cross-device" in str(e).lower() or "different" in str(e).lower():
-                error_msg = (
-                    f"Cannot move '{source_path.name}' across different drives using move operation.\n\n"
-                    f"This is a system limitation. The file will be copied instead."
-                )
-                # Fallback to copy operation for cross-device moves
-                try:
-                    return self.copy_file(source_path, category_path)
-                except Exception as copy_err:
-                    error_msg = f"Failed to copy '{source_path.name}' as fallback: {copy_err}"
             else:
                 error_msg = f"OS error moving '{source_path.name}' to '{dest_dir}': {e}"
-            if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="move", metadata={'error': error_msg})
+            _record_move_failure(error_msg)
             raise OSError(error_msg) from e
-        except FileNotFoundError as e:
-            error_msg = (
-                f"Source file not found: '{source_path}'.\n\n"
-                f"The file may have been moved or deleted by another program."
-            )
-            if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="move", metadata={'error': error_msg})
-            raise FileNotFoundError(error_msg) from e
+        except ValueError:
+            _record_move_failure("Validation error")
+            raise
         except Exception as e:
             # Catch-all for unexpected errors
             error_msg = (
                 f"Unexpected error moving '{source_path.name}': {type(e).__name__}: {e}\n\n"
                 f"The file may be locked or in use by another program."
             )
-            if not self.dry_run:
-                self.history.log_operation(str(source_path), "failed", operation_type="move", metadata={'error': error_msg})
+            _record_move_failure(error_msg)
             raise RuntimeError(error_msg) from e
 
-    def rename_file(self, file_path, new_name=None, options=None):
+    def rename_file(self, file_path, new_name=None, options=None, log_history=True):
         """
         Enhanced file renaming with multiple options
         
@@ -955,10 +1169,13 @@ class FileOperations:
                 - custom_prefix (str): Add custom prefix
                 - custom_suffix (str): Add custom suffix
                 - remove_special_chars (bool): Remove special characters
+            log_history (bool): Whether to record the rename in history
         
         Returns:
             Path: New file path
         """
+        file_path = Path(file_path)
+        new_path = file_path
         try:
             # SECURITY: Validate file path
             file_path = self._validate_path(file_path, must_exist=True, operation_type="rename")
@@ -1026,29 +1243,38 @@ class FileOperations:
             
             new_path = file_path.parent / f"{final_name}{extension}"
 
-            
-            if options['add_sequence'] and new_path.exists():
-                counter = 1
-                while new_path.exists():
-                    sequence_name = f"{final_name}_{counter}{extension}"
-                    new_path = file_path.parent / sequence_name
-                    counter += 1
+            if new_path.exists():
+                is_same_file = False
+                try:
+                    is_same_file = os.path.samefile(file_path, new_path)
+                except OSError:
+                    is_same_file = False
 
-            
+                if not is_same_file:
+                    if options['add_sequence']:
+                        counter = 1
+                        while new_path.exists():
+                            sequence_name = f"{final_name}_{counter}{extension}"
+                            new_path = file_path.parent / sequence_name
+                            counter += 1
+                    else:
+                        raise FileExistsError(f"Destination file already exists: {new_path}")
+
             file_path.rename(new_path)
 
             
-            metadata = {
-                'original_name': str(file_path),
-                'new_name': str(new_path),
-                'options_used': options
-            }
-            self.history.log_operation(
-                str(file_path),
-                str(new_path),
-                operation_type="rename",
-                metadata=metadata
-            )
+            if log_history:
+                metadata = {
+                    'original_name': str(file_path),
+                    'new_name': str(new_path),
+                    'options_used': options
+                }
+                self.history.log_operation(
+                    str(file_path),
+                    str(new_path),
+                    operation_type="rename",
+                    metadata=metadata
+                )
 
             return new_path
 
@@ -1060,24 +1286,28 @@ class FileOperations:
                 f"• Located in a protected directory\n\n"
                 f"Close any programs using this file and try again."
             )
-            self.history.log_operation(
-                str(file_path),
-                "failed",
-                operation_type="rename",
-                metadata={'error': error_msg}
-            )
+            if log_history:
+                self.history.log_operation(
+                    str(file_path),
+                    "failed",
+                    operation_type="rename",
+                    metadata={'error': error_msg},
+                    status="failed"
+                )
             raise PermissionError(error_msg) from e
         except FileExistsError as e:
             error_msg = (
                 f"Cannot rename '{file_path.name}' to '{new_path.name}' - target file already exists.\n\n"
                 f"Choose a different name or enable sequence numbering."
             )
-            self.history.log_operation(
-                str(file_path),
-                "failed",
-                operation_type="rename",
-                metadata={'error': error_msg}
-            )
+            if log_history:
+                self.history.log_operation(
+                    str(file_path),
+                    "failed",
+                    operation_type="rename",
+                    metadata={'error': error_msg},
+                    status="failed"
+                )
             raise FileExistsError(error_msg) from e
         except OSError as e:
             if "file name too long" in str(e).lower():
@@ -1096,24 +1326,28 @@ class FileOperations:
                 )
             else:
                 error_msg = f"OS error renaming '{file_path.name}': {e}"
-            self.history.log_operation(
-                str(file_path),
-                "failed",
-                operation_type="rename",
-                metadata={'error': error_msg}
-            )
+            if log_history:
+                self.history.log_operation(
+                    str(file_path),
+                    "failed",
+                    operation_type="rename",
+                    metadata={'error': error_msg},
+                    status="failed"
+                )
             raise OSError(error_msg) from e
         except Exception as e:
             error_msg = (
                 f"Unexpected error renaming '{file_path.name}': {type(e).__name__}: {e}\n\n"
                 f"Check that the file exists and is not in use."
             )
-            self.history.log_operation(
-                str(file_path),
-                "failed",
-                operation_type="rename",
-                metadata={'error': error_msg}
-            )
+            if log_history:
+                self.history.log_operation(
+                    str(file_path),
+                    "failed",
+                    operation_type="rename",
+                    metadata={'error': error_msg},
+                    status="failed"
+                )
             raise RuntimeError(error_msg) from e
 
     def batch_rename(self, file_paths, pattern=None, options=None):
@@ -1191,7 +1425,8 @@ class FileOperations:
                 "batch_rename",
                 "failed_validation",
                 operation_type="batch_rename",
-                metadata={'error': error_msg, 'files': file_paths}
+                metadata={'error': error_msg, 'files': file_paths},
+                status="failed"
             )
             logger.error(f"FL-011: Validation failed - {error_msg}")
             raise ValueError(error_msg) from e
@@ -1206,13 +1441,20 @@ class FileOperations:
             for index, (source_path, dest_path, new_name) in enumerate(planned_operations):
                 logger.debug(f"FL-011: Renaming [{index+1}/{len(planned_operations)}]: {source_path.name} -> {new_name or 'auto'}")
                 
-                # Execute the rename using the existing rename_file method
-                # This handles all the edge cases, sequencing, logging, etc.
-                new_path = self.rename_file(source_path, new_name, options)
+                # Execute the rename without logging until the entire batch commits
+                new_path = self.rename_file(source_path, new_name, options, log_history=False)
                 
                 # Track this operation for potential rollback
                 completed_operations.append((new_path, source_path))
                 results[str(source_path)] = str(new_path)
+
+            for new_path, orig_path in completed_operations:
+                self.history.log_operation(
+                    str(orig_path),
+                    str(new_path),
+                    operation_type="rename",
+                    metadata={'options_used': options}
+                )
             
             logger.info(f"FL-011: Batch rename completed successfully - {len(results)} files renamed")
             return results
@@ -1271,7 +1513,8 @@ class FileOperations:
                     'files_completed': len(completed_operations),
                     'rollback_status': rollback_status,
                     'rollback_failures': len(rollback_failures)
-                }
+                },
+                status="failed"
             )
             
             # Re-raise the original error with rollback context
@@ -1281,305 +1524,33 @@ class FileOperations:
                 # Clean rollback - re-raise original exception type
                 raise type(e)(error_msg) from e
 
+    def get_categorizer(self):
+        """Return the active FileCategorizationAI instance, creating it lazily."""
+        with self._categorizer_lock:
+            if self._categorizer is None:
+                from .categorization import FileCategorizationAI
+                self._categorizer = FileCategorizationAI(
+                    nlp=None,
+                    config_manager=self.config_manager,
+                )
+            elif self.config_manager is not None and getattr(self._categorizer, 'config_manager', None) is None:
+                self._categorizer.set_config_manager(self.config_manager)
+            return self._categorizer
+
     def categorize_file(self, file_path):
         """
-        Categorize a file based on its extension, content, and metadata
-        
+        Categorize a file based on custom rules, filename tokens, metadata,
+        extension, and content using the unified FileCategorizationAI engine.
+
         Args:
-            file_path (str): Path to the file
-            
+            file_path (str or Path): Path to the file
+
         Returns:
             str: category/subcategory path
         """
-        # SECURITY: Validate file path
         file_path = self._validate_path(file_path, must_exist=True, operation_type="categorize")
-        file_ext = file_path.suffix.lower().replace('.', '')
-        file_name = file_path.name.lower()
-        
-        # Enhanced extension mapping with more file types
-        ext_mapping = {
-            # Documents
-            'pdf': 'documents/pdf',
-            'doc': 'documents/word',
-            'docx': 'documents/word',
-            'txt': 'documents/text',
-            'rtf': 'documents/text',
-            'md': 'documents/text',
-            'epub': 'documents/ebooks',
-            'mobi': 'documents/ebooks',
-            'azw': 'documents/ebooks',
-            'azw3': 'documents/ebooks',
-            'log': 'documents/text',
-            'tex': 'documents/text',
-            
-            # Images - Enhanced with specific format subcategories
-            'jpg': 'images/jpg',
-            'jpeg': 'images/jpg',
-            'png': 'images/png',
-            'gif': 'images/gif',
-            'bmp': 'images/bmp',
-            'webp': 'images/webp',
-            'heic': 'images/heic',
-            'heif': 'images/heic',
-            'jfif': 'images/jpg',
-            'svg': 'images/vector',
-            'ai': 'images/vector',
-            'eps': 'images/vector',
-            'raw': 'images/raw',
-            'cr2': 'images/raw',
-            'nef': 'images/raw',
-            'arw': 'images/raw',
-            'dng': 'images/raw',
-            'tiff': 'images/tiff',
-            'tif': 'images/tiff',
-            
-            # Videos
-            'mp4': 'videos/movies',
-            'avi': 'videos/movies',
-            'mkv': 'videos/movies',
-            'mov': 'videos/movies',
-            'wmv': 'videos/movies',
-            'webm': 'videos/movies',
-            'flv': 'videos/movies',
-            'm4v': 'videos/movies',
-            'mpg': 'videos/movies',
-            'mpeg': 'videos/movies',
-            '3gp': 'videos/mobile',
-            '3g2': 'videos/mobile',
-            
-            # Audio
-            'mp3': 'audio/music',
-            'wav': 'audio/music',
-            'flac': 'audio/lossless',
-            'm4a': 'audio/music',
-            'aac': 'audio/music',
-            'ogg': 'audio/music',
-            'wma': 'audio/music',
-            'opus': 'audio/voice',
-            'aiff': 'audio/lossless',
-            'alac': 'audio/lossless',
-            'm3u': 'audio/playlists',
-            'pls': 'audio/playlists',
-            
-            # Code
-            'py': 'code/python',
-            'pyw': 'code/python',
-            'ipynb': 'code/python',
-            'js': 'code/javascript',
-            'jsx': 'code/javascript',
-            'ts': 'code/javascript',
-            'tsx': 'code/javascript',
-            'html': 'code/web',
-            'htm': 'code/web',
-            'css': 'code/web',
-            'scss': 'code/web',
-            'sass': 'code/web',
-            'less': 'code/web',
-            'php': 'code/web',
-            'java': 'code/java',
-            'jar': 'code/java',
-            'class': 'code/java',
-            'cpp': 'code/cpp',
-            'c': 'code/cpp',
-            'h': 'code/cpp',
-            'hpp': 'code/cpp',
-            'cs': 'code/csharp',
-            'go': 'code/other',
-            'rs': 'code/other',
-            'rb': 'code/other',
-            'swift': 'code/other',
-            'kt': 'code/other',
-            'json': 'code/data',
-            'xml': 'code/data',
-            'yaml': 'code/data',
-            'yml': 'code/data',
-            'toml': 'code/data',
-            'sql': 'code/data',
-            'sh': 'code/scripts',
-            'bash': 'code/scripts',
-            'ps1': 'code/scripts',
-            'bat': 'code/scripts',
-            'cmd': 'code/scripts',
-            
-            # Archives
-            'zip': 'archives/compressed',
-            'rar': 'archives/compressed',
-            '7z': 'archives/compressed',
-            'tar': 'archives/compressed',
-            'gz': 'archives/compressed',
-            'bz2': 'archives/compressed',
-            'xz': 'archives/compressed',
-            'tgz': 'archives/compressed',
-            'iso': 'archives/disk',
-            'dmg': 'archives/disk',
-            
-            # Office
-            'xlsx': 'office/spreadsheets',
-            'xls': 'office/spreadsheets',
-            'csv': 'office/spreadsheets',
-            'ods': 'office/spreadsheets',
-            'pptx': 'office/presentations',
-            'ppt': 'office/presentations',
-            'pps': 'office/presentations',
-            'ppsx': 'office/presentations',
-            'odp': 'office/presentations',
-            'dotx': 'office/templates',
-            'potx': 'office/templates',
-            'xltx': 'office/templates',
-            'pst': 'office/outlook',
-            'ost': 'office/outlook',
-            'msg': 'office/outlook',
-            'accdb': 'office/database',
-            'mdb': 'office/database',
-            
-            # Applications
-            'exe': 'applications/windows',
-            'msi': 'applications/windows',
-            'dll': 'applications/windows',
-            'app': 'applications/mac',
-            'pkg': 'applications/mac',
-            'deb': 'applications/linux',
-            'rpm': 'applications/linux',
-            'appimage': 'applications/linux',
-            'apk': 'applications/mobile',
-            'ipa': 'applications/mobile',
-            
-            # Design
-            'eps': 'design/vector',
-            'dwg': 'design/cad',
-            'dxf': 'design/cad',
-            'stl': 'design/3d',
-            'obj': 'design/3d',
-            'fbx': 'design/3d',
-            'blend': 'design/3d',
-            '3ds': 'design/3d',
-            'ttf': 'design/fonts',
-            'otf': 'design/fonts',
-            'woff': 'design/fonts',
-            'woff2': 'design/fonts',
-        }
-        
-        # Check for AI-generated images by filename pattern
-        ai_patterns = {
-            'chatgpt': ['chatgpt', 'gpt', 'openai', 'dall-e', 'dalle', 'dall e'],
-            'midjourney': ['midjourney', 'mj'],
-            'stable_diffusion': ['stable diffusion', 'stablediffusion', 'sd'],
-            'bing': ['bing ai', 'bing image', 'bing creator'],
-            'bard': ['bard', 'google bard', 'google ai'],
-            'claude': ['claude', 'anthropic'],
-            'other_ai': ['ai generated', 'ai created', 'ai image', 'generated by ai']
-        }
-        
-        if file_ext in ['jpg', 'jpeg', 'png', 'webp']:
-            for ai_source, patterns in ai_patterns.items():
-                if any(pattern in file_name for pattern in patterns):
-                    return f"ai_images/{ai_source}"
-        
-        # Check for social media files by filename pattern
-        # WhatsApp
-        if 'whatsapp' in file_name or 'wa' in file_name:
-            if file_ext in ['mp4', 'avi', '3gp', 'mov']:
-                return 'videos/whatsapp'
-            elif file_ext in ['jpg', 'jpeg', 'png']:
-                return 'images/whatsapp'
-        
-        # Telegram
-        if 'telegram' in file_name or 'tg' in file_name:
-            if file_ext in ['mp4', 'avi', '3gp', 'mov']:
-                return 'videos/telegram'
-            elif file_ext in ['jpg', 'jpeg', 'png']:
-                return 'images/telegram'
-        
-        # Instagram
-        if 'instagram' in file_name or 'ig' in file_name:
-            if file_ext in ['mp4', 'avi', '3gp', 'mov']:
-                return 'videos/instagram'
-            elif file_ext in ['jpg', 'jpeg', 'png']:
-                return 'images/instagram'
-        
-        # Facebook
-        if 'facebook' in file_name or 'fb' in file_name:
-            if file_ext in ['mp4', 'avi', '3gp', 'mov']:
-                return 'videos/facebook'
-            elif file_ext in ['jpg', 'jpeg', 'png']:
-                return 'images/facebook'
-        
-        # YouTube
-        if 'youtube' in file_name or 'yt' in file_name:
-            if file_ext in ['mp4', 'avi', 'mkv', 'mov']:
-                return 'videos/youtube'
-        
-        # Try to categorize by extension first
-        category_path = ext_mapping.get(file_ext, None)
-        
-        # If extension not found, try to categorize by content patterns
-        if category_path is None:
-            # Check if it's a text file we can analyze
-            if self._is_text_file(file_path):
-                # PERFORMANCE FIX: Skip very large files (over 10MB)
-                file_size = file_path.stat().st_size
-                if file_size > 10 * 1024 * 1024:  # 10MB
-                    # Large file, skip content analysis
-                    category_path = 'misc/other'
-                # SECURITY FIX: Check if file is truly text before reading
-                elif not self._is_binary_file(file_path):
-                    # PERFORMANCE FIX: Use thread pool with timeout to prevent UI freezes
-                    executor = get_io_executor()
-                    # Pass timeout to _read_file_sync for internal timeout enforcement
-                    # Also keep future.result timeout as defense-in-depth
-                    future = executor.submit(_read_file_sync, file_path, 1000, timeout=2.0)
-                    
-                    try:
-                        # Wait max 3 seconds for file read (includes overhead + internal 2s timeout)
-                        content = future.result(timeout=3.0)
-                        
-                        # Check for code patterns
-                        if any(pattern in content for pattern in ['def ', 'class ', 'import ', 'function', 'var ', 'const ']):
-                            category_path = 'code/other'
-                        # Check for data patterns
-                        elif any(pattern in content for pattern in ['{', '[', '<html>', '<xml>', 'SELECT ', 'CREATE TABLE']):
-                            category_path = 'code/data'
-                        # Default to text documents
-                        else:
-                            category_path = 'documents/text'
-                    except concurrent.futures.TimeoutError:
-                        # File read timed out (hung handle, slow drive, network issue)
-                        print(f"Warning: File read timeout for '{file_path.name}'. Categorizing as misc.")
-                        category_path = 'misc/other'
-                    except PermissionError as e:
-                        # User doesn't have permission to read the file
-                        print(f"Warning: Permission denied reading '{file_path.name}' for analysis. Categorizing as misc.")
-                        category_path = 'misc/other'
-                    except OSError as e:
-                        # I/O error, possibly corrupted file or disk issue
-                        print(f"Warning: I/O error reading '{file_path.name}': {e}. Categorizing as misc.")
-                        category_path = 'misc/other'
-                    except UnicodeDecodeError as e:
-                        # File not actually text despite extension
-                        print(f"Warning: Unable to decode '{file_path.name}' as text. Categorizing as misc.")
-                        category_path = 'misc/other'
-                    except Exception as e:
-                        # Unexpected error during content analysis
-                        print(f"Warning: Unexpected error analyzing '{file_path.name}': {type(e).__name__}: {e}. Categorizing as misc.")
-                        category_path = 'misc/other'
-                else:
-                    # Binary file disguised as text extension
-                    category_path = 'misc/other'
-            else:
-                # Use filename patterns as a last resort
-                if any(pattern in file_name for pattern in ['screenshot', 'screen', 'capture']):
-
-                    category_path = 'images/screenshots'
-                elif any(pattern in file_name for pattern in ['invoice', 'receipt', 'bill', 'statement']):
-                    category_path = 'documents/financial'
-                elif any(pattern in file_name for pattern in ['backup', 'bak', 'old', 'archive']):
-                    category_path = 'archives/backups'
-                elif any(pattern in file_name for pattern in ['install', 'setup']):
-                    category_path = 'applications/installers'
-                else:
-                    category_path = 'misc/other'
-        
-        return category_path
+        categorizer = self.get_categorizer()
+        return categorizer.categorize_file(file_path)
         
     def _is_text_file(self, file_path):
         """Check if file is likely a text file based on extension.
