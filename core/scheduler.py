@@ -2,6 +2,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
+from contextlib import nullcontext
 import logging
 from pathlib import Path
 import threading
@@ -13,37 +14,80 @@ logger = logging.getLogger('Sortify.Scheduler')
 
 class SortScheduler:
     """Enhanced scheduler for automated sorting tasks with improved reliability and features"""
-    def __init__(self, file_ops, categorizer):
-        self.scheduler = BackgroundScheduler()
-        # Capture move_file as a snapshot at construction time so that later
-        # mutations to file_ops (e.g. base_dir changes) don't affect jobs that
-        # were already scheduled.  Jobs bake in the callable they need rather
-        # than keeping a live reference to the mutable file_ops object.
-        self._move_file_fn = file_ops.move_file
+    def __init__(self, file_ops=None, categorizer=None):
+        self._lock = threading.Lock()
+        self._scheduler_stopped = False
+        self.scheduler = self._create_scheduler()
+        self._file_ops = file_ops
+        self._move_file_fn = file_ops.move_file if file_ops is not None else None
         self.categorizer = categorizer
         self.jobs = {}
         self.job_history = {}
         self.max_history_per_job = 10
         self.recursive_sort = False  # Default to non-recursive sorting
-        
-        # Set up event listeners for job execution
-        self.scheduler.add_listener(self._job_executed_event, EVENT_JOB_EXECUTED)
-        self.scheduler.add_listener(self._job_error_event, EVENT_JOB_ERROR)
-        
+
+    def _create_scheduler(self):
+        sched = BackgroundScheduler()
+        sched.add_listener(self._job_executed_event, EVENT_JOB_EXECUTED)
+        sched.add_listener(self._job_error_event, EVENT_JOB_ERROR)
+        return sched
+
+    @property
+    def file_ops(self):
+        return self._file_ops
+
+    @file_ops.setter
+    def file_ops(self, value):
+        self._file_ops = value
+        self._move_file_fn = value.move_file if value is not None else None
+
+    def _ensure_allowed_dir(self, folder_path, file_ops=None):
+        ops = file_ops or self._file_ops
+        if ops is not None and hasattr(ops, 'allowed_dirs'):
+            try:
+                resolved = Path(folder_path).resolve()
+                if resolved not in ops.allowed_dirs:
+                    ops.allowed_dirs.append(resolved)
+            except Exception:
+                pass
+
     def start(self):
-        """Start the scheduler"""
+        """Start (or restart after shutdown) the scheduler"""
+        if self._scheduler_stopped:
+            self.scheduler = self._create_scheduler()
+            self._scheduler_stopped = False
+            # Re-register stored interval/cron jobs onto the fresh scheduler instance
+            for name, info in list(self.jobs.items()):
+                trigger = info.get('trigger')
+                if trigger is not None:
+                    job = self.scheduler.add_job(
+                        self._sort_folder,
+                        trigger=trigger,
+                        args=[
+                            Path(info['folder_path']),
+                            info.get('recursive', False),
+                            name,
+                            info.get('move_fn') or self._move_file_fn,
+                            info.get('file_ops') or self._file_ops,
+                        ],
+                        id=name,
+                        replace_existing=True,
+                    )
+                    info['job'] = job
+                    info['next_run'] = getattr(job, 'next_run_time', None)
         if not self.scheduler.running:
             self.scheduler.start()
             logger.info("Scheduler started")
-            
+
     def stop(self):
         """Stop the scheduler"""
         if self.scheduler.running:
-            self.scheduler.shutdown()
+            self.scheduler.shutdown(wait=False)
+            self._scheduler_stopped = True
             logger.info("Scheduler stopped")
-            
-    def add_job(self, folder_path, name, trigger_type='daily', day_of_week=None, 
-                hour=0, minute=0, day=1, interval_minutes=None, recursive=False):
+
+    def add_job(self, folder_path, name, trigger_type='daily', day_of_week=None,
+                hour=0, minute=0, day=1, interval_minutes=None, recursive=False, replace=False):
         """Add a scheduled sorting job with enhanced options
         
         Args:
@@ -65,8 +109,10 @@ class SortScheduler:
             
         # Validate that job name doesn't already exist
         if name in self.jobs:
-            raise ValueError(f"Job '{name}' already exists. Choose a different name or remove the existing job first.")
-            
+            if not replace:
+                raise ValueError(f"Job '{name}' already exists. Choose a different name or remove the existing job first.")
+            self.remove_job(name)
+
         # Configure the trigger based on type
         if trigger_type == 'interval' and interval_minutes is not None:
             trigger = IntervalTrigger(minutes=interval_minutes)
@@ -77,45 +123,49 @@ class SortScheduler:
         elif trigger_type == 'weekly':
             if day_of_week is None:
                 day_of_week = 0  # Default to Monday
+            day_of_week = max(0, min(6, int(day_of_week)))
             trigger = CronTrigger(day_of_week=day_of_week, hour=hour, minute=minute)
             days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
             schedule_desc = f"weekly on {days[day_of_week]} at {hour:02d}:{minute:02d}"
         elif trigger_type == 'monthly':
+            day = max(1, min(31, int(day or 1)))
             trigger = CronTrigger(day=day, hour=hour, minute=minute)
             schedule_desc = f"monthly on day {day} at {hour:02d}:{minute:02d}"
         else:
             logger.error(f"Unknown trigger type: {trigger_type}")
             return False
-            
-        # Capture the move callable now so the job is insulated from any
-        # future mutations to the file_ops object (e.g. base_dir changes).
+
+        self._ensure_allowed_dir(folder_path)
         move_fn = self._move_file_fn
+        file_ops_ref = self._file_ops
 
         # Add the job to the scheduler
         job = self.scheduler.add_job(
             self._sort_folder,
             trigger=trigger,
-            args=[folder_path, recursive, name, move_fn],
+            args=[folder_path, recursive, name, move_fn, file_ops_ref],
             id=name,
             replace_existing=True
         )
-        
+
         # Store job info
-        self.jobs[name] = {
-            'job': job,
-            'folder_path': str(folder_path),
-            'schedule': schedule_desc,
-            'trigger_type': trigger_type,
-            'recursive': recursive,
-            'created_at': datetime.now(),
-            'last_run': None,
-            'next_run': job.next_run_time,
-            'run_count': 0,
-            'error_count': 0
-        }
-        
-        # Initialize job history
-        self.job_history[name] = []
+        with self._lock:
+            self.jobs[name] = {
+                'job': job,
+                'trigger': trigger,
+                'move_fn': move_fn,
+                'file_ops': file_ops_ref,
+                'folder_path': str(folder_path),
+                'schedule': schedule_desc,
+                'trigger_type': trigger_type,
+                'recursive': recursive,
+                'created_at': datetime.now(),
+                'last_run': None,
+                'next_run': getattr(job, 'next_run_time', None),
+                'run_count': 0,
+                'error_count': 0
+            }
+            self.job_history[name] = []
         
         logger.info(f"Scheduled sorting job '{name}' for {folder_path} {schedule_desc} (recursive={recursive})")
         return True
@@ -225,95 +275,125 @@ class SortScheduler:
             return True
         return False
         
-    def _sort_folder(self, folder_path, recursive=False, job_name=None, move_fn=None):
-        """Sort all files in the given folder with improved handling"""
+    def _sort_folder(self, folder_path, recursive=False, job_name=None, move_fn=None, file_ops=None):
+        """Sort all files in the given folder cleanly inside an operation session."""
         folder_path = Path(folder_path)
+        active_ops = file_ops or self._file_ops
+        self._ensure_allowed_dir(folder_path, active_ops)
+
         start_time = time.time()
         files_processed = 0
         files_moved = 0
         errors = 0
-        
+
         logger.info(f"Running scheduled sort for folder: {folder_path} (recursive={recursive})")
-        
+
         try:
-            # Get all files in the folder (recursive or non-recursive)
+            base_resolved = None
+            if active_ops is not None and getattr(active_ops, 'base_dir', None) is not None:
+                try:
+                    base_resolved = Path(active_ops.base_dir).resolve()
+                except Exception:
+                    base_resolved = None
+
             if recursive:
-                files = [f for f in folder_path.glob('**/*') if f.is_file()]
+                candidates = folder_path.glob('**/*')
             else:
-                files = [f for f in folder_path.iterdir() if f.is_file()]
-            
+                candidates = folder_path.iterdir()
+
+            files = []
+            for f in candidates:
+                if not f.is_file() or f.is_symlink():
+                    continue
+                if base_resolved is not None:
+                    try:
+                        if f.resolve().is_relative_to(base_resolved):
+                            continue
+                    except Exception:
+                        pass
+                files.append(f)
+
             if not files:
                 logger.info(f"No files found to sort in {folder_path}")
                 return
-                
+
             total_files = len(files)
             logger.info(f"Found {total_files} files to sort")
-            
-            # Sort each file
-            for file_path in files:
-                try:
-                    files_processed += 1
-                    
-                    # Skip zero-byte files
-                    if file_path.stat().st_size == 0:
-                        logger.warning(f"Skipping zero-byte file: {file_path}")
-                        continue
-                    
-                    category = self.categorizer.categorize_file(file_path)
-                    
-                    # Try to move the file with retry logic
-                    self._move_with_retry(file_path, category, move_fn)
-                    files_moved += 1
-                    
-                except Exception as e:
-                    errors += 1
-                    logger.error(f"Error sorting file {file_path}: {e}")
-            
+
+            session_ctx = (
+                active_ops.operation_session()
+                if active_ops is not None and hasattr(active_ops, 'operation_session')
+                else nullcontext()
+            )
+            with session_ctx:
+                for file_path in files:
+                    try:
+                        files_processed += 1
+
+                        # Skip zero-byte files
+                        if file_path.stat().st_size == 0:
+                            logger.warning(f"Skipping zero-byte file: {file_path}")
+                            continue
+
+                        if self.categorizer is not None:
+                            category = self.categorizer.categorize_file(file_path)
+                        elif active_ops is not None:
+                            category = active_ops.categorize_file(file_path)
+                        else:
+                            raise RuntimeError("No categorizer configured for scheduler")
+
+                        # Try to move the file with retry logic
+                        self._move_with_retry(file_path, category, move_fn)
+                        files_moved += 1
+
+                    except Exception as e:
+                        errors += 1
+                        logger.error(f"Error sorting file {file_path}: {e}")
+
             duration = time.time() - start_time
             logger.info(f"Completed scheduled sort for {folder_path}: {files_moved}/{total_files} files moved in {duration:.2f}s")
-            
+
             # Update job statistics
-            if job_name and job_name in self.jobs:
-                self.jobs[job_name]['last_run'] = datetime.now()
-                self.jobs[job_name]['run_count'] += 1
-                
-                # Add to job history
-                history_entry = {
-                    'timestamp': datetime.now(),
-                    'duration': duration,
-                    'files_processed': files_processed,
-                    'files_moved': files_moved,
-                    'errors': errors
-                }
-                
-                self.job_history[job_name].append(history_entry)
-                
-                # Trim history if needed
-                if len(self.job_history[job_name]) > self.max_history_per_job:
-                    self.job_history[job_name] = self.job_history[job_name][-self.max_history_per_job:]
-            
+            with self._lock:
+                if job_name and job_name in self.jobs:
+                    self.jobs[job_name]['last_run'] = datetime.now()
+                    self.jobs[job_name]['run_count'] += 1
+
+                    history_entry = {
+                        'timestamp': datetime.now(),
+                        'duration': duration,
+                        'files_processed': files_processed,
+                        'files_moved': files_moved,
+                        'errors': errors
+                    }
+
+                    self.job_history.setdefault(job_name, []).append(history_entry)
+                    if len(self.job_history[job_name]) > self.max_history_per_job:
+                        self.job_history[job_name] = self.job_history[job_name][-self.max_history_per_job:]
+
         except Exception as e:
             logger.error(f"Error during scheduled sort of {folder_path}: {e}")
-            
-            # Update error statistics
-            if job_name and job_name in self.jobs:
-                self.jobs[job_name]['error_count'] += 1
-    
+
+            with self._lock:
+                if job_name and job_name in self.jobs:
+                    self.jobs[job_name]['error_count'] += 1
+
     def _move_with_retry(self, file_path, category, move_fn=None):
         """Try to move a file with retry logic for locked files"""
-        # Use the callable captured at job-creation time; fall back to the
-        # snapshot stored on boot if somehow not passed (defensive).
         fn = move_fn or self._move_file_fn
         if fn is None:
             logger.error(f"Cannot move file {file_path}: no move_file callable available")
             return False
-            
+
         max_retries = 3
         retry_delay = 1.0  # seconds
-        
+
         for attempt in range(max_retries):
             try:
-                fn(file_path, category)
+                try:
+                    fn(file_path, category, skip_confirmation=True)
+                except TypeError:
+                    fn(file_path, category)
                 logger.info(f"Sorted {file_path.name} to {category}")
                 return True
             except PermissionError:
