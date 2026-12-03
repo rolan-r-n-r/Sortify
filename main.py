@@ -1,6 +1,7 @@
 import sys
 import os
 import logging
+from logging.handlers import RotatingFileHandler
 import sqlite3
 import sqlite3.dbapi2  # Explicitly import to ensure it's included in the build
 import time
@@ -38,21 +39,38 @@ except Exception:
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtCore import QTimer, Qt
 
-# Set up logging
-log_file = Path(os.path.expanduser('~')) / 'AppData' / 'Roaming' / 'Sortify' / 'debug.log'
-log_file.parent.mkdir(parents=True, exist_ok=True)
+from core.paths import (
+    enforce_private_permissions,
+    get_base_path as _core_get_base_path,
+    get_data_dir as _core_get_data_dir,
+    get_log_file,
+)
 
+# Set up bounded rotating logging (INFO by default; --debug or SORTIFY_DEBUG=1 for DEBUG)
+log_file = get_log_file()
+log_file.parent.mkdir(parents=True, exist_ok=True)
+_default_log_level = (
+    logging.DEBUG
+    if ("--debug" in sys.argv or os.environ.get("SORTIFY_DEBUG", "").strip() in {"1", "true", "yes"})
+    else logging.INFO
+)
+
+_rotating_handler = RotatingFileHandler(
+    str(log_file),
+    maxBytes=5 * 1024 * 1024,
+    backupCount=3,
+    encoding='utf-8',
+)
 logging.basicConfig(
-    filename=str(log_file),
-    level=logging.DEBUG,
+    level=_default_log_level,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    filemode='a'
+    handlers=[_rotating_handler],
 )
 
 # Add console handler for development environment
 if not getattr(sys, 'frozen', False):
     console = logging.StreamHandler()
-    console.setLevel(logging.DEBUG)
+    console.setLevel(_default_log_level)
     formatter = logging.Formatter('%(name)s - %(levelname)s - %(message)s')
     console.setFormatter(formatter)
     logging.getLogger('').addHandler(console)
@@ -60,8 +78,9 @@ if not getattr(sys, 'frozen', False):
 # Create a logger
 logger = logging.getLogger('Sortify')
 
-# Global mutex handle for singleton enforcement
+# Global mutex / lock handle for singleton enforcement
 _app_mutex = None
+_unix_lock_fh = None
 
 # Log uncaught exceptions
 def exception_hook(exctype, value, tb):
@@ -83,25 +102,11 @@ sys.excepthook = exception_hook
 
 # Determine base path
 def get_base_path():
-    if getattr(sys, 'frozen', False):
-        # Running as compiled executable
-        return Path(sys.executable).parent
-    else:
-        # Running in development environment
-        return Path(__file__).parent
+    return _core_get_base_path()
 
 # Determine data directory
 def get_data_dir():
-    if getattr(sys, 'frozen', False):
-        # Running as compiled executable - use user's AppData folder
-        data_dir = Path(os.path.expanduser('~')) / 'AppData' / 'Roaming' / 'Sortify' / 'data'
-    else:
-        # Running in development environment - use local data folder
-        data_dir = get_base_path() / 'data'
-    
-    # Ensure the directory exists
-    data_dir.mkdir(parents=True, exist_ok=True)
-    
+    data_dir = _core_get_data_dir()
     logger.info(f"Data directory: {data_dir}")
     return data_dir
 
@@ -280,14 +285,8 @@ def ensure_database_file():
     
     logger.info(f"Checking database file at {db_path}")
     
-    # Set directory permissions on Windows
-    if os.name == 'nt':
-        try:
-            import subprocess
-            subprocess.run(['icacls', str(data_dir), '/grant', 'Everyone:F'], check=False)
-            logger.info("Set directory permissions using icacls")
-        except Exception as e:
-            logger.warning(f"Failed to set directory permissions: {e}")
+    # Ensure private directory permissions
+    enforce_private_permissions(data_dir, is_dir=True)
     
     # Check if database file exists
     if not db_path.exists():
@@ -324,15 +323,24 @@ def ensure_database_file():
                     backup_path = db_path.parent / f"history.db.backup_{timestamp}"
                     
                     try:
-                        # Copy corrupted database to backup (don't use rename to preserve original)
+                        # Prefer sqlite3.Connection.backup() so any WAL frames are included cleanly
                         import shutil
-                        shutil.copy2(db_path, backup_path)
+                        try:
+                            with sqlite3.connect(str(db_path), timeout=5.0) as src_conn, \
+                                 sqlite3.connect(str(backup_path)) as dst_conn:
+                                src_conn.backup(dst_conn)
+                        except Exception:
+                            shutil.copy2(db_path, backup_path)
+                            for sidecar in (".db-wal", ".db-shm"):
+                                sc = db_path.with_suffix(sidecar)
+                                if sc.exists():
+                                    shutil.copy2(sc, backup_path.parent / (backup_path.name + sidecar.replace(".db", "")))
                         logger.info(f"✓ Created backup at: {backup_path}")
                         
                         # Also preserve as .db.bak if it doesn't exist (for compatibility)
                         legacy_backup = db_path.with_suffix(".db.bak")
                         if not legacy_backup.exists():
-                            shutil.copy2(db_path, legacy_backup)
+                            shutil.copy2(backup_path, legacy_backup)
                             logger.info(f"✓ Created legacy backup at: {legacy_backup}")
                         else:
                             logger.info(f"Preserving existing backup at: {legacy_backup}")
@@ -404,17 +412,7 @@ def create_new_database(db_path):
         
         # Enable foreign keys
         cursor.execute("PRAGMA foreign_keys = ON")
-        
-        # Create operations table
-        cursor.execute("""
-        CREATE TABLE IF NOT EXISTS operations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source TEXT NOT NULL,
-            target TEXT NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-        """)
-        
+
         # Create history table
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS history (
@@ -445,81 +443,22 @@ def create_new_database(db_path):
         return False
 
 def _set_windows_file_permissions(db_path):
-    """Helper function to set Windows file permissions using multiple methods"""
-    import stat
-    import subprocess
-    
-    # Remove read-only attribute
-    try:
-        current_mode = db_path.stat().st_mode
-        if current_mode & stat.S_IREAD and not current_mode & stat.S_IWRITE:
-            os.chmod(str(db_path), stat.S_IREAD | stat.S_IWRITE)
-            logging.info(f"Removed read-only attribute from {db_path}")
-    except Exception as mode_error:
-        logging.warning(f"Could not check/set file mode: {str(mode_error)}")
-    
-    # Try icacls first
-    try:
-        subprocess.run(['icacls', str(db_path), '/grant', 'Everyone:F'], check=False)
-        logging.info(f"Set permissions using icacls on {db_path}")
-        return True
-    except Exception as icacls_error:
-        logging.warning(f"Failed to set permissions with icacls: {str(icacls_error)}")
-    
-    # Try cacls as fallback
-    try:
-        subprocess.run(['cacls', str(db_path), '/e', '/g', 'Everyone:F'], check=False)
-        logging.info(f"Set permissions using cacls on {db_path}")
-        return True
-    except Exception as cacls_error:
-        logging.warning(f"Failed to set permissions with cacls: {str(cacls_error)}")
-    
-    # Try win32security as last resort
-    try:
-        import win32security
-        import ntsecuritycon as con
-        
-        username = os.environ.get('USERNAME')
-        domain = os.environ.get('USERDOMAIN')
-        
-        security = win32security.GetFileSecurity(str(db_path), win32security.DACL_SECURITY_INFORMATION)
-        dacl = security.GetSecurityDescriptorDacl()
-        sid, _, _ = win32security.LookupAccountName(domain, username)
-        dacl.AddAccessAllowedAce(win32security.ACL_REVISION, con.FILE_ALL_ACCESS, sid)
-        security.SetSecurityDescriptorDacl(1, dacl, 0)
-        win32security.SetFileSecurity(str(db_path), win32security.DACL_SECURITY_INFORMATION, security)
-        
-        logging.info("Set Windows permissions using win32security")
-        return True
-    except ImportError:
-        logging.warning("win32security not available")
-    except Exception as win32_error:
-        logging.warning(f"Failed to set permissions with win32security: {str(win32_error)}")
-    
-    return False
+    """Helper function to ensure database file is writable by current owner only."""
+    return enforce_private_permissions(db_path, is_dir=False)
 
 def set_database_permissions(db_path):
-    """Set appropriate permissions on the database file"""
+    """Set restrictive owner-only permissions on the database file."""
     try:
-        if os.name == 'nt':  # Windows
-            success = _set_windows_file_permissions(db_path)
-            
-            # Verify file is writable
-            try:
-                with open(db_path, 'a+') as f:
-                    f.write("")
-                logging.info("Verified file is writable")
-            except Exception as write_error:
-                logging.warning(f"File may still not be writable: {str(write_error)}")
-            
-            return success
-        else:  # Unix-like
-            import stat
-            db_path.chmod(0o666)  # Read/write for all users
-            logging.info("Set Unix permissions on database file")
-            return True
+        success = enforce_private_permissions(db_path, is_dir=False)
+        try:
+            with open(db_path, 'a+'):
+                pass
+            logging.info("Verified database file is writable")
+        except Exception as write_error:
+            logging.warning(f"File may still not be writable: {write_error}")
+        return success
     except Exception as e:
-        logging.error(f"Failed to set permissions: {str(e)}")
+        logging.error(f"Failed to set permissions: {e}")
         return False
 
 def attempt_fix_database_permissions(db_path):
@@ -538,16 +477,34 @@ def attempt_fix_database_permissions(db_path):
         return False
 
 def check_single_instance():
-    """Check if another instance is already running using Windows mutex
+    """Check if another instance is already running (Windows mutex or POSIX flock).
     
     Returns:
         bool: True if this is the only instance, False if another is running
     """
-    global _app_mutex
-    
-    # Only enforce singleton on Windows with pywin32 available
-    if os.name != 'nt' or win32event is None:
-        logger.info("Singleton check skipped (not Windows or pywin32 unavailable)")
+    global _app_mutex, _unix_lock_fh
+
+    if os.name != 'nt':
+        try:
+            import fcntl
+            lock_path = get_data_dir() / '.sortify.lock'
+            _unix_lock_fh = open(lock_path, 'w')
+            fcntl.flock(_unix_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            enforce_private_permissions(lock_path, is_dir=False)
+            logger.info("Application POSIX file lock acquired successfully")
+            return True
+        except BlockingIOError:
+            logger.warning("Another instance of Sortify is already running (flock)")
+            if _unix_lock_fh is not None:
+                _unix_lock_fh.close()
+                _unix_lock_fh = None
+            return False
+        except Exception as e:
+            logger.warning(f"POSIX singleton check failed ({e}); continuing")
+            return True
+
+    if win32event is None:
+        logger.info("Singleton check skipped (pywin32 unavailable)")
         return True
     
     mutex_name = "Global\\Sortify_SingleInstance_Mutex"
@@ -572,23 +529,35 @@ def check_single_instance():
         return True
 
 def release_mutex():
-    """Release the application mutex on exit"""
-    global _app_mutex
+    """Release the application mutex / file lock on exit"""
+    global _app_mutex, _unix_lock_fh
     
     if _app_mutex and os.name == 'nt' and win32api is not None:
         try:
             win32api.CloseHandle(_app_mutex)
+            _app_mutex = None
             logger.info("Application mutex released")
         except Exception as e:
             logger.error(f"Failed to release mutex: {e}")
 
-def parse_arguments():
+    if _unix_lock_fh is not None:
+        try:
+            import fcntl
+            fcntl.flock(_unix_lock_fh.fileno(), fcntl.LOCK_UN)
+            _unix_lock_fh.close()
+            _unix_lock_fh = None
+            logger.info("Application POSIX file lock released")
+        except Exception as e:
+            logger.error(f"Failed to release POSIX lock: {e}")
+
+def parse_arguments(argv=None):
     """Parse command-line arguments"""
     parser = argparse.ArgumentParser(
         description='Sortify - Intelligent File Organization System',
         epilog='Examples:\n'
                '  python main.py --dry-run --source "C:\\Downloads" --organize\n'
                '  python main.py --yes --source "C:\\Downloads" --organize\n'
+               '  python main.py --command "move all PDFs to Archive" --source "C:\\Downloads"\n'
                '  python main.py  (launches GUI)',
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -598,15 +567,35 @@ def parse_arguments():
     parser.add_argument('--yes', '-y', action='store_true',
                        help='Skip confirmation prompts')
     parser.add_argument('--source', type=str,
-                       help='Source directory to organize')
+                       help='Source directory to organize or query')
     parser.add_argument('--organize', action='store_true',
                        help='Organize files in the source directory')
+    parser.add_argument('--recursive', '-r', action='store_true',
+                       help='Scan subdirectories recursively when organizing')
     parser.add_argument('--dest', type=str,
                        help='Destination base path (default: ~/Documents)')
     parser.add_argument('--folder', type=str, default='Organized Files',
                        help='Organization folder name (default: Organized Files)')
+    parser.add_argument('--command', '-c', type=str,
+                       help='Execute a natural language Sortify command in headless CLI mode')
+    parser.add_argument('--undo-last', action='store_true',
+                       help='Undo the most recent file operation from history')
+    parser.add_argument('--redo', action='store_true',
+                       help='Redo the most recently undone file operation')
+    parser.add_argument('--debug', action='store_true',
+                       help='Enable verbose DEBUG logging')
     
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def _cli_confirm_prompt(operation_type, file_path, message, parent=None):
+    """Terminal confirmation prompt used by interactive headless CLI mode."""
+    try:
+        answer = input(f"{message} [y/N]: ").strip().lower()
+        return answer in {'y', 'yes'}
+    except EOFError:
+        return False
+
 
 def run_cli_mode(args):
     """
@@ -619,19 +608,88 @@ def run_cli_mode(args):
         int: Exit code (0 for success, 1 for error)
     """
     try:
+        from contextlib import nullcontext
+        from core.config_manager import ConfigManager
         from core.file_operations import FileOperations
         
         print("\n" + "="*60)
         print("🗂️  Sortify - File Organization")
         print("="*60)
-        
-        # Validate source directory
+
+        config_manager = ConfigManager()
+
+        # Undo / Redo CLI commands
+        if getattr(args, 'undo_last', False):
+            from core.history import HistoryManager
+            hm = HistoryManager()
+            success, message = hm.undo_last_operation()
+            print(f"{'✅' if success else '❌'} {message}")
+            return 0 if success else 1
+
+        if getattr(args, 'redo', False):
+            from core.history import HistoryManager
+            hm = HistoryManager()
+            success, message = hm.redo_last_operation()
+            print(f"{'✅' if success else '❌'} {message}")
+            return 0 if success else 1
+
+        # Natural language CLI command mode (--command)
+        if getattr(args, 'command', None):
+            from core.command_parser import CommandParser
+
+            base_source = Path(args.source).expanduser().resolve() if args.source else None
+            if base_source is not None and (not base_source.exists() or not base_source.is_dir()):
+                print(f"\n❌ Error: Invalid --source directory: {base_source}")
+                return 1
+
+            if base_source is not None:
+                base_path = str(base_source.parent)
+                folder_name = base_source.name
+                allowed_dirs = [base_source]
+            elif args.dest:
+                dest_path = Path(args.dest).expanduser().resolve()
+                base_path = str(dest_path)
+                folder_name = args.folder
+                allowed_dirs = [dest_path]
+            else:
+                default_dest = (Path.home() / "Documents").resolve()
+                base_path = str(default_dest)
+                folder_name = args.folder
+                allowed_dirs = [default_dest]
+
+            parser = CommandParser()
+            parsed = parser.parse_command(args.command)
+            if parsed.get('action') == 'unknown':
+                print(f"\n❌ Could not understand command: {parsed.get('error', 'unknown')}")
+                return 1
+
+            print(f"\n📝 Command: {args.command}")
+            print(f"🔎 Action: {parsed.get('action')}")
+
+            file_ops = FileOperations(
+                base_path=base_path,
+                folder_name=folder_name,
+                dry_run=args.dry_run,
+                skip_confirmations=args.yes,
+                allowed_dirs=allowed_dirs,
+                config_manager=config_manager,
+                confirm_callback=None if (args.yes or args.dry_run) else _cli_confirm_prompt,
+            )
+            with (nullcontext() if args.dry_run else file_ops.operation_session()):
+                success, message = parser.execute_command(parsed, file_ops)
+            print(f"{'✅' if success else '❌'} {message}")
+            if args.dry_run and getattr(file_ops, 'dry_run_manager', None):
+                file_ops.dry_run_manager.print_operations_table()
+                file_ops.dry_run_manager.print_summary()
+            return 0 if success else 1
+
+        # Validate source directory for standard organize/dry-run CLI flow
         if not args.source:
             print("\n❌ Error: --source argument is required for CLI mode")
-            print("   Example: python main.py --dry-run --source \"C:\\Downloads\" --organize")
+            print("   Example: python main.py --dry-run --source \"~/Downloads\" --organize")
             return 1
         
-        source_path = Path(args.source)
+        source_path = Path(args.source).expanduser().resolve()
         if not source_path.exists():
             print(f"\n❌ Error: Source directory does not exist: {source_path}")
             return 1
@@ -641,10 +699,10 @@ def run_cli_mode(args):
             return 1
         
         # Determine destination
-        dest_base = args.dest or str(Path.home() / "Documents")
+        dest_base = str((Path(args.dest).expanduser() if args.dest else (Path.home() / "Documents")).resolve())
         
         print(f"\n📂 Source: {source_path}")
-        print(f"📁 Destination: {dest_base}/{args.folder}")
+        print(f"📁 Destination: {Path(dest_base) / args.folder}")
         
         if args.dry_run:
             print("🔍 Mode: DRY-RUN (preview only)")
@@ -655,20 +713,29 @@ def run_cli_mode(args):
         
         print()
         
-        # Initialize FileOperations
+        # Initialize FileOperations with source_path explicitly allowed
         file_ops = FileOperations(
             base_path=dest_base,
-            folder_name=args.folder, 
+            folder_name=args.folder,
             dry_run=args.dry_run,
-            skip_confirmations=args.yes
+            skip_confirmations=args.yes,
+            allowed_dirs=[source_path],
+            config_manager=config_manager,
+            confirm_callback=None if (args.yes or args.dry_run) else _cli_confirm_prompt,
         )
         
-        # Create category folders (skipped in dry-run mode)
-        if not args.dry_run:
-            file_ops.create_category_folders()
-        
-        # Get all files from source directory
-        files = [f for f in source_path.iterdir() if f.is_file()]
+        dest_resolved = Path(file_ops.base_dir).resolve()
+        candidates = source_path.rglob('*') if getattr(args, 'recursive', False) else source_path.iterdir()
+        files = []
+        for f in candidates:
+            if not f.is_file() or f.is_symlink():
+                continue
+            try:
+                if f.resolve().is_relative_to(dest_resolved):
+                    continue
+            except Exception:
+                pass
+            files.append(f)
         
         if not files:
             print("ℹ️  No files found in source directory.")
@@ -676,46 +743,35 @@ def run_cli_mode(args):
         
         print(f"📊 Found {len(files)} files to process\n")
         
-        # Start operation session
-        file_ops.start_operations()
-        
-        # Process each file
         processed = 0
         skipped = 0
         errors = 0
         
-        for file_path in files:
-            try:
-                # Categorize the file
-                category_path = file_ops.categorize_file(file_path)
-                
-                # Move the file (or record dry-run operation)
-                result = file_ops.move_file(file_path, category_path, skip_confirmation=args.yes)
-                
-                if result:
-                    processed += 1
-                    if not args.dry_run:
-                        print(f"  ✓ {file_path.name} → {category_path}")
-                else:
-                    skipped += 1
+        session_ctx = nullcontext() if args.dry_run else file_ops.operation_session()
+        with session_ctx:
+            for file_path in files:
+                try:
+                    category_path = file_ops.categorize_file(file_path)
+                    result = file_ops.move_file(file_path, category_path, skip_confirmation=args.yes)
                     
-            except Exception as e:
-                errors += 1
-                print(f"  ✗ {file_path.name}: {str(e)}")
-        
-        # Finalize operations
-        file_ops.finalize_operations()
+                    if result:
+                        processed += 1
+                        if not args.dry_run:
+                            print(f"  ✓ {file_path.name} → {category_path}")
+                    else:
+                        skipped += 1
+                except Exception as e:
+                    errors += 1
+                    print(f"  ✗ {file_path.name}: {str(e)}")
         
         # Print results
         print("\n" + "="*60)
         
         if args.dry_run:
-            # Show dry-run table
             if hasattr(file_ops, 'dry_run_manager') and file_ops.dry_run_manager:
                 file_ops.dry_run_manager.print_operations_table()
                 file_ops.dry_run_manager.print_summary()
         else:
-            # Show actual results
             print("\n✨ Organization Complete!")
             print(f"   Processed: {processed} files")
             if skipped > 0:
@@ -724,7 +780,7 @@ def run_cli_mode(args):
                 print(f"   Errors: {errors} files")
             print()
         
-        return 0
+        return 0 if errors == 0 else 1
         
     except Exception as e:
         print(f"\n❌ Error: {str(e)}")
@@ -736,7 +792,14 @@ def main():
     args = parse_arguments()
     
     # Check if we should run in CLI mode (headless, no GUI)
-    if args.dry_run or args.source:
+    if (
+        args.dry_run
+        or args.source
+        or args.organize
+        or getattr(args, 'command', None)
+        or getattr(args, 'undo_last', False)
+        or getattr(args, 'redo', False)
+    ):
         # Run in CLI mode
         return run_cli_mode(args)
     
