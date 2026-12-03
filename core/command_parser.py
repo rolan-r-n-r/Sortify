@@ -89,8 +89,10 @@ class IntentClassifier:
     # rejecting clearly unrelated input.
     THRESHOLD = 0.45
 
-    def __init__(self):
-        self._model = None
+    def __init__(self, model=None, model_name: str = 'all-MiniLM-L6-v2', local_files_only: bool | None = None):
+        self._model_name = model_name
+        self._local_files_only = local_files_only
+        self._model = model
         self._proto_embeddings = None
         self._st_util = None
         self._lock = threading.Lock()
@@ -113,7 +115,18 @@ class IntentClassifier:
             from sentence_transformers import SentenceTransformer, util as st_util
 
             self._st_util = st_util
-            self._model = SentenceTransformer('all-MiniLM-L6-v2')
+            if self._model is None:
+                try:
+                    from core.ai_categorizer import get_shared_sentence_transformer
+                    self._model = get_shared_sentence_transformer(
+                        self._model_name,
+                        local_files_only=self._local_files_only,
+                    )
+                except Exception:
+                    if self._local_files_only:
+                        self._model = SentenceTransformer(self._model_name, local_files_only=True)
+                    else:
+                        self._model = SentenceTransformer(self._model_name)
 
             # Pre-compute prototype embeddings (done once, cached forever)
             self._proto_embeddings = {
@@ -253,10 +266,17 @@ class EntityExtractor:
         re.IGNORECASE
     )
 
-    def __init__(self):
-        self._nlp = None
+    def __init__(self, nlp=None):
+        self._nlp = nlp
         self._lock = threading.Lock()
-        self._available = None  # None = not yet tried
+        self._available = True if nlp is not None else None  # None = not yet tried
+
+    def set_nlp_model(self, nlp):
+        """Inject an already-loaded spaCy model into EntityExtractor."""
+        if nlp is not None:
+            with self._lock:
+                self._nlp = nlp
+                self._available = True
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -451,7 +471,7 @@ class CommandParser:
     by the rest of the application.
     """
 
-    def __init__(self):
+    def __init__(self, intent_model=None, spacy_nlp=None, local_files_only: bool | None = None):
         """Initialise the command parser."""
         # Map canonical intent → parse handler
         self.commands = {
@@ -473,11 +493,11 @@ class CommandParser:
             r'older than (\d+) days':       self._get_older_than_days,
         }
 
-        # Semantic intent classifier (lazy-loaded on first parse_command call)
-        self._intent_clf = IntentClassifier()
+        # Semantic intent classifier (lazy-loaded or shared on first parse_command call)
+        self._intent_clf = IntentClassifier(model=intent_model, local_files_only=local_files_only)
 
-        # spaCy-powered entity extractor (lazy-loaded, falls back to regex)
-        self._entity_extractor = EntityExtractor()
+        # spaCy-powered entity extractor (reuses injected spacy_nlp or lazy-loads)
+        self._entity_extractor = EntityExtractor(nlp=spacy_nlp)
 
         # Thread-local storage: holds the *original* (pre-normalised) command
         # text so that _extract_destination / _extract_source always see the
@@ -485,6 +505,10 @@ class CommandParser:
         self._tls = threading.local()
 
         logging.info("CommandParser initialised")
+
+    def set_nlp_model(self, nlp):
+        """Inject a loaded spaCy model into the underlying EntityExtractor."""
+        self._entity_extractor.set_nlp_model(nlp)
 
     # ------------------------------------------------------------------
     # Public API
@@ -890,7 +914,12 @@ class CommandParser:
         failed_count = 0
         for file in files:
             try:
-                result = file_ops.move_file(file, destination, skip_confirmation=True)
+                result = file_ops.move_file(
+                    file,
+                    destination,
+                    skip_confirmation=True,
+                    allow_absolute_dest=Path(destination).is_absolute(),
+                )
                 if result:
                     moved_count += 1
                 else:
@@ -925,7 +954,11 @@ class CommandParser:
         failed_count = 0
         for file in files:
             try:
-                result = file_ops.copy_file(file, destination)
+                result = file_ops.copy_file(
+                    file,
+                    destination,
+                    allow_absolute_dest=Path(destination).is_absolute(),
+                )
                 if result:
                     copied_count += 1
                 else:
@@ -950,9 +983,20 @@ class CommandParser:
         method = command.get('method', 'type')
 
         if source:
-            source_path = Path(file_ops.base_dir) / source
-            if not source_path.exists() or not source_path.is_dir():
-                return False, f"Source folder '{source}' not found"
+            try:
+                base_resolved = Path(file_ops.base_dir).resolve()
+                candidate = (base_resolved / source).resolve()
+                if not candidate.is_relative_to(base_resolved):
+                    return False, f"Invalid source folder '{source}': path traversal is not allowed"
+                source_path = file_ops._validate_path(
+                    candidate,
+                    must_exist=True,
+                    operation_type="organize",
+                )
+            except (ValueError, FileNotFoundError) as e:
+                return False, str(e)
+            if not source_path.is_dir():
+                return False, f"Source folder '{source}' is not a directory"
         else:
             source_path = Path(file_ops.base_dir)
 
@@ -1049,18 +1093,17 @@ class CommandParser:
                 if pattern == 'date':
                     mtime = datetime.datetime.fromtimestamp(file.stat().st_mtime)
                     date_str = mtime.strftime('%Y-%m-%d')
-                    new_name = f"{file.stem}_{date_str}{file.suffix}"
+                    new_stem = f"{file.stem}_{date_str}"
                 elif pattern == 'sequential':
-                    new_name = f"{file.stem}_{renamed_count + 1:03d}{file.suffix}"
+                    new_stem = f"{file.stem}_{renamed_count + 1:03d}"
                 elif pattern == 'lowercase':
-                    new_name = file.name.lower()
+                    new_stem = file.stem.lower()
                 elif pattern == 'uppercase':
-                    new_name = file.name.upper()
+                    new_stem = file.stem.upper()
                 else:
                     continue
 
-                new_path = file.parent / new_name
-                file.rename(new_path)
+                file_ops.rename_file(file, new_name=new_stem, options={'add_sequence': True})
                 renamed_count += 1
             except Exception as e:
                 logging.error(f"Error renaming file {file}: {e}")
@@ -1072,58 +1115,45 @@ class CommandParser:
     # ------------------------------------------------------------------
 
     def _get_files_matching_criteria(self, command, base_dir):
-        """Return a list of ``Path`` objects matching the criteria in *command*."""
+        """Return a list of ``Path`` objects matching criteria via streaming scandir."""
+        from .file_utils import iter_files_scandir
+
         base_path = Path(base_dir)
         if not base_path.exists() or not base_path.is_dir():
             logging.error(f"Base directory does not exist: {base_dir}")
             return []
 
-        try:
-            all_files = list(base_path.glob('**/*'))
-            matching_files = [f for f in all_files if f.is_file()]
-        except Exception as e:
-            logging.error(f"Error scanning directory {base_dir}: {e}")
-            return []
-
-        # ── Filter by file types ────────────────────────────────────────
-        file_types = command.get('file_types')
-        if file_types:
-            matching_files = [
-                f for f in matching_files
-                if any(f.name.lower().endswith(f'.{ext.lower()}') for ext in file_types)
-            ]
-
-        # ── Filter by time constraint ───────────────────────────────────
-        time_constraint = command.get('time_constraint')
-        if time_constraint:
-            operator = time_constraint.get('operator')
-            value    = time_constraint.get('value')
-
-            filtered = []
-            for file in matching_files:
-                try:
-                    mtime = datetime.datetime.fromtimestamp(file.stat().st_mtime).date()
-                    if operator == '==' and mtime == value:
-                        filtered.append(file)
-                    elif operator == '>' and mtime > value:
-                        filtered.append(file)
-                    elif operator == '<' and mtime < value:
-                        filtered.append(file)
-                except Exception as e:
-                    logging.error(f"Error checking file time for {file}: {e}")
-            matching_files = filtered
-
-        # ── Filter by source ────────────────────────────────────────────
+        scan_root = base_path
         source = command.get('source')
         if source:
             source_path = base_path / source
-            if source_path.exists():
-                matching_files = [
-                    f for f in matching_files
-                    if source_path in f.parents or f.parent == source_path
-                ]
-            else:
+            if not source_path.exists() or not source_path.is_dir():
                 logging.warning(f"Source path does not exist: {source_path}")
                 return []
+            scan_root = source_path
+
+        file_types = command.get('file_types')
+        ext_suffixes = tuple(f'.{ext.lower()}' for ext in file_types) if file_types else None
+        time_constraint = command.get('time_constraint')
+        operator = time_constraint.get('operator') if time_constraint else None
+        value = time_constraint.get('value') if time_constraint else None
+
+        matching_files = []
+        for file in iter_files_scandir(scan_root, recursive=True):
+            if ext_suffixes and not file.name.lower().endswith(ext_suffixes):
+                continue
+            if time_constraint:
+                try:
+                    mtime = datetime.datetime.fromtimestamp(file.stat().st_mtime).date()
+                    if operator == '==' and mtime != value:
+                        continue
+                    elif operator == '>' and mtime <= value:
+                        continue
+                    elif operator == '<' and mtime >= value:
+                        continue
+                except Exception as e:
+                    logging.error(f"Error checking file time for {file}: {e}")
+                    continue
+            matching_files.append(file)
 
         return matching_files

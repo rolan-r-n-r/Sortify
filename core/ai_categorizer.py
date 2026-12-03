@@ -1,14 +1,14 @@
 import os
+import json
 import threading
 import re
-import pickle
 import logging
 import hashlib
 import numpy as np
 from pathlib import Path
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from sklearn.feature_extraction.text import TfidfVectorizer  # Changed from CountVectorizer
+from sklearn.feature_extraction.text import TfidfVectorizer, TfidfTransformer  # Changed from CountVectorizer
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.pipeline import Pipeline
@@ -19,11 +19,15 @@ from .file_utils import is_text_file as _is_text_file_util, is_binary_file as _i
 
 # Try to import text extraction libraries, but make them optional
 try:
-    from PyPDF2 import PdfReader
+    from pypdf import PdfReader
     PYPDF2_AVAILABLE = True
 except ImportError:
-    logging.warning("PyPDF2 module not found. PDF text extraction will be limited.")
-    PYPDF2_AVAILABLE = False
+    try:
+        from PyPDF2 import PdfReader
+        PYPDF2_AVAILABLE = True
+    except ImportError:
+        logging.warning("pypdf/PyPDF2 module not found. PDF text extraction will be limited.")
+        PYPDF2_AVAILABLE = False
 
 try:
     from docx import Document
@@ -64,77 +68,195 @@ except Exception as e:
 # will progressively upgrade these prototypes.
 # ---------------------------------------------------------------------------
 _BOOTSTRAP_CORPUS: list[tuple[str, str]] = [
-    # documents
-    ("invoice receipt payment bill statement tax pdf report",       "documents/pdf"),
-    ("word document report essay letter memo rtf docx odt",        "documents/word"),
-    ("spreadsheet budget table data rows columns xls xlsx ods csv","documents/excel"),
-    ("slide deck presentation pptx ppt odp show keynote",         "documents/powerpoint"),
-    ("plain text readme notes log txt md rst",                     "documents/text"),
+    # documents (3 samples per category so priors & RandomForest target checks are valid)
+    ("invoice receipt payment bill statement tax pdf",             "documents/pdf"),
+    ("contract agreement manual handbook research paper pdf",      "documents/pdf"),
+    ("official certificate transcript report form pdf",            "documents/pdf"),
+    ("word document report essay letter memo docx",                "documents/word"),
+    ("curriculum vitae resume cover letter proposal rtf odt",      "documents/word"),
+    ("meeting minutes draft manuscript doc docm chapter",          "documents/word"),
+    ("spreadsheet budget table data rows columns xlsx",            "documents/excel"),
+    ("financial ledger payroll expense sheet xls csv",             "documents/excel"),
+    ("inventory tracker pivot chart ods tsv xlsm",                 "documents/excel"),
+    ("slide deck presentation keynote show pptx",                  "documents/powerpoint"),
+    ("pitch deck quarterly slides lecture ppt odp",                "documents/powerpoint"),
+    ("training seminar slides workshop handout pps ppsx",          "documents/powerpoint"),
+    ("plain text readme changelog notes txt md",                   "documents/text"),
+    ("todo list journal diary draft log rst",                      "documents/text"),
+    ("license instructions release notes markdown tex",            "documents/text"),
     # images
-    ("photo picture jpg jpeg jfif portrait landscape snapshot",    "images/jpg"),
-    ("screenshot png graphic icon ui transparent clip",            "images/png"),
-    ("animation gif meme loop frame sprite",                       "images/gif"),
-    ("bitmap bmp raster pixel",                                    "images/bmp"),
-    ("webp compressed image modern web",                           "images/webp"),
-    ("heic heif apple iphone photo",                               "images/heic"),
-    ("tiff tif scanned document high quality raw",                 "images/tiff"),
-    ("svg vector ai eps illustrator graphic design",               "images/vector"),
-    ("raw cr2 nef arw dng camera unprocessed",                     "images/raw"),
+    ("photo picture portrait landscape snapshot jpg",              "images/jpg"),
+    ("camera dslr vacation holiday family jpeg jfif",              "images/jpg"),
+    ("wedding birthday travel album photograph jpg",               "images/jpg"),
+    ("transparent graphic icon logo badge ui png",                 "images/png"),
+    ("screenshot window capture desktop screen png",               "images/png"),
+    ("diagram flowchart mockup wireframe banner png",              "images/png"),
+    ("animation gif meme reaction loop sprite",                    "images/gif"),
+    ("animated sticker avatar clip frame gif",                     "images/gif"),
+    ("short looping graphic motion banner gif",                    "images/gif"),
+    ("bitmap bmp raster uncompressed pixel art",                   "images/bmp"),
+    ("windows bitmap dib paint monochrome bmp",                    "images/bmp"),
+    ("legacy sprite tile bitmap raster bmp",                       "images/bmp"),
+    ("webp compressed web graphic modern image",                   "images/webp"),
+    ("website hero thumbnail lossless lossy webp",                 "images/webp"),
+    ("browser optimized sticker picture webp",                     "images/webp"),
+    ("heic heif apple iphone ios camera photo",                    "images/heic"),
+    ("live photo burst hdr portrait heic",                         "images/heic"),
+    ("mobile gallery high efficiency image heif",                  "images/heic"),
+    ("tiff tif scanned document archive fax",                      "images/tiff"),
+    ("high resolution print prepress scan tiff",                   "images/tiff"),
+    ("multi page archival scan lossless tif",                      "images/tiff"),
+    ("svg vector illustrator eps logo icon",                       "images/vector"),
+    ("scalable path geometry drawing clipart svg",                 "images/vector"),
+    ("print artwork vector outline adobe ai eps",                  "images/vector"),
+    ("raw cr2 nef arw dng camera sensor",                          "images/raw"),
+    ("unprocessed canon nikon sony negative dng",                  "images/raw"),
+    ("photography lightroom darktable camera raw cr2",             "images/raw"),
     # ai images
-    ("chatgpt dalle gpt openai generated ai image",               "ai_images/chatgpt"),
-    ("midjourney mj ai art dream generated",                      "ai_images/midjourney"),
-    ("stable diffusion sd ai generative img2img",                  "ai_images/stable_diffusion"),
-    ("bing ai image creator microsoft generated",                  "ai_images/bing"),
+    ("chatgpt dalle gpt openai generated ai art",                  "ai_images/chatgpt"),
+    ("openai dalle prompt render synthesis chatgpt",               "ai_images/chatgpt"),
+    ("gpt4 generated concept illustration dalle",                  "ai_images/chatgpt"),
+    ("midjourney mj ai dream art fantasy render",                  "ai_images/midjourney"),
+    ("midjourney prompt upscaled grid v6 mj",                      "ai_images/midjourney"),
+    ("stylized ai concept artwork midjourney mj",                  "ai_images/midjourney"),
+    ("stable diffusion sd generative img2img txt2img",             "ai_images/stable_diffusion"),
+    ("automatic1111 comfyui checkpoint lora sd png",               "ai_images/stable_diffusion"),
+    ("diffusion sampler steps cfg scale stablediffusion",          "ai_images/stable_diffusion"),
+    ("bing ai image creator microsoft copilot",                    "ai_images/bing"),
+    ("microsoft designer bing creator ai artwork",                 "ai_images/bing"),
+    ("bing generated illustration prompt creator",                 "ai_images/bing"),
     # videos
-    ("video movie film mp4 mkv avi mov hdvideo",                  "videos/movies"),
-    ("shorts clip webm reel youtube brief",                        "videos/shorts"),
-    ("whatsapp wa chat video mp4 3gp mobile",                      "videos/whatsapp"),
-    ("telegram tg channel video clip",                             "videos/telegram"),
-    ("instagram ig reels story video",                             "videos/instagram"),
-    ("facebook fb watch video mp4",                                "videos/facebook"),
-    ("youtube yt download video mkv mp4",                          "videos/youtube"),
+    ("video movie film mp4 mkv avi mov",                           "videos/movies"),
+    ("cinema episode documentary screencast m4v mpg",              "videos/movies"),
+    ("hd recording camcorder footage clip mp4 mov",                "videos/movies"),
+    ("shorts clip webm reel vertical snippet",                     "videos/shorts"),
+    ("browser video webm vp9 loop short clip",                     "videos/shorts"),
+    ("quick highlight teaser motion clip webm",                    "videos/shorts"),
+    ("whatsapp wa chat forwarded video mp4 3gp",                   "videos/whatsapp"),
+    ("mobile messenger status clip whatsapp wa",                   "videos/whatsapp"),
+    ("whatsapp family group video message mp4",                    "videos/whatsapp"),
+    ("telegram tg channel video clip download",                    "videos/telegram"),
+    ("telegram saved media video forward tg",                      "videos/telegram"),
+    ("messenger channel broadcast clip telegram tg",               "videos/telegram"),
+    ("instagram ig reels story IGTV video",                        "videos/instagram"),
+    ("social reel vertical clip instagram ig",                     "videos/instagram"),
+    ("instagram feed highlight video post ig",                     "videos/instagram"),
+    ("facebook fb watch live stream video mp4",                    "videos/facebook"),
+    ("social feed shared clip facebook fb",                        "videos/facebook"),
+    ("facebook page video download archive fb",                    "videos/facebook"),
+    ("youtube yt download tutorial lecture video",                 "videos/youtube"),
+    ("vlog music video playlist download yt",                      "videos/youtube"),
+    ("youtube channel recording stream mkv mp4 yt",                "videos/youtube"),
     # audio
-    ("music mp3 flac wav aac album track song artist",            "audio/music"),
-    ("voice recording ogg wma speech memo podcast",               "audio/voice"),
+    ("music mp3 flac wav aac album track song",                    "audio/music"),
+    ("soundtrack concert single remix artist m4a",                 "audio/music"),
+    ("lossless stereo audio mastering recording flac wav",         "audio/music"),
+    ("voice recording ogg wma speech memo podcast",                "audio/voice"),
+    ("interview dictation call note lecture opus ogg",             "audio/voice"),
+    ("spoken audiobook voicemail clip wma",                        "audio/voice"),
     # code
-    ("python script code py function class import module",        "code/python"),
-    ("javascript html css web page browser jsx tsx node",         "code/web"),
-    ("sql database json xml yaml data schema config",             "code/data"),
-    ("shell bash powershell batch ps1 bat sh command",            "code/scripts"),
+    ("python script code py function class import",                "code/python"),
+    ("django flask fastapi pytest module pyw",                     "code/python"),
+    ("jupyter notebook pandas numpy machine learning ipynb",       "code/python"),
+    ("javascript html css web page jsx tsx",                       "code/web"),
+    ("react vue frontend stylesheet dom php htm",                  "code/web"),
+    ("browser component template markup scss css",                 "code/web"),
+    ("sql database json xml yaml schema config",                   "code/data"),
+    ("query migration fixture payload yml toml sql",               "code/data"),
+    ("structured configuration dataset record json xml",           "code/data"),
+    ("shell bash powershell batch ps1 bat sh",                     "code/scripts"),
+    ("automation deploy cron startup script bash sh",              "code/scripts"),
+    ("windows command prompt installer ps1 cmd bat",               "code/scripts"),
     # archives
-    ("zip archive compressed rar tar 7z gz bundle",               "archives/compressed"),
-    ("iso disk image img virtual cd dvd",                         "archives/disk_images"),
+    ("zip archive compressed rar tar 7z gz",                       "archives/compressed"),
+    ("backup bundle tarball package bz2 xz tgz",                   "archives/compressed"),
+    ("release artifact compressed installer archive zip 7z",       "archives/compressed"),
+    ("iso disk image img virtual cd dvd",                          "archives/disk_images"),
+    ("bootable installer live usb mac dmg iso",                    "archives/disk_images"),
+    ("operating system snapshot volume image img iso",             "archives/disk_images"),
     # office
-    ("template dotx potx xltx office style",                     "office/templates"),
-    ("outlook email pst ost msg mailbox",                          "office/outlook"),
-    ("access database accdb mdb query table",                      "office/database"),
+    ("template dotx potx xltx office style macro",                 "office/templates"),
+    ("letterhead invoice boilerplate spreadsheet dotx xltx",       "office/templates"),
+    ("corporate slide theme presentation template potx",           "office/templates"),
+    ("outlook email pst ost msg mailbox inbox",                    "office/outlook"),
+    ("archived mail attachment thread export pst msg",             "office/outlook"),
+    ("exchange offline folder backup email ost",                   "office/outlook"),
+    ("access database accdb mdb query form table",                 "office/database"),
+    ("microsoft access relational report mdb accdb",               "office/database"),
+    ("desktop database catalog records accdb",                     "office/database"),
 ]
 
 
+_SHARED_ST_MODELS: dict[str, object] = {}
+_SHARED_ST_LOCK = threading.Lock()
+
+
+def get_shared_sentence_transformer(model_name: str = 'all-MiniLM-L6-v2', local_files_only: bool | None = None):
+    """Return a shared SentenceTransformer instance cached per *model_name*.
+
+    Prefers loading strictly from the local HuggingFace cache first
+    (``local_files_only=True``) so startup stays fast and offline-safe, and only
+    attempts a network download if offline mode is disabled and the model is not
+    yet cached locally.
+    """
+    if not SENTENCE_TRANSFORMERS_AVAILABLE:
+        raise ImportError(
+            "sentence-transformers is not installed. "
+            "Install it with: pip install sentence-transformers"
+        )
+
+    if local_files_only is None:
+        local_files_only = os.environ.get('SORTIFY_OFFLINE', '').strip().lower() in {'1', 'true', 'yes'}
+
+    with _SHARED_ST_LOCK:
+        cached = _SHARED_ST_MODELS.get(model_name)
+        if cached is not None:
+            return cached
+
+        model = None
+        try:
+            model = SentenceTransformer(model_name, local_files_only=True)
+            logging.info("Loaded cached Sentence Transformer model offline: %s", model_name)
+        except TypeError:
+            # Stub / mock constructor without local_files_only parameter
+            model = SentenceTransformer(model_name)
+        except Exception as local_err:
+            if local_files_only:
+                logging.error("Offline mode enabled and cached model '%s' not found: %s", model_name, local_err)
+                raise
+            logging.info("Local cache miss for %s (%s); downloading...", model_name, local_err)
+            model = SentenceTransformer(model_name)
+            logging.info("Model %s downloaded and loaded successfully!", model_name)
+
+        _SHARED_ST_MODELS[model_name] = model
+        return model
+
+
 def _run_with_timeout(func, args=(), kwargs=None, timeout_seconds=10):
-    """Execute a function with a timeout limit.
-    
-    Args:
-        func: Function to execute
-        args: Positional arguments for the function
-        kwargs: Keyword arguments for the function
-        timeout_seconds: Maximum time allowed for execution
-        
-    Returns:
-        The function's return value if successful
-        
-    Raises:
-        TimeoutError: If function execution exceeds timeout_seconds
+    """Execute a function with a non-blocking timeout limit.
+
+    Uses ``executor.shutdown(wait=False, cancel_futures=True)`` on timeout so
+    the caller returns immediately instead of blocking in ``__exit__``.
     """
     if kwargs is None:
         kwargs = {}
-    
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(func, *args, **kwargs)
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(func, *args, **kwargs)
+    try:
+        result = future.result(timeout=timeout_seconds)
+        executor.shutdown(wait=False)
+        return result
+    except FuturesTimeoutError:
+        future.cancel()
         try:
-            return future.result(timeout=timeout_seconds)
-        except FuturesTimeoutError:
-            raise TimeoutError(f"Function {func.__name__} exceeded timeout of {timeout_seconds} seconds")
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # pragma: no cover - Python <3.9 fallback
+            executor.shutdown(wait=False)
+        raise TimeoutError(f"Function {func.__name__} exceeded timeout of {timeout_seconds} seconds")
+    except Exception:
+        executor.shutdown(wait=False)
+        raise
 
 
 def compute_file_hash(file_path):
@@ -331,21 +453,24 @@ class SentenceTransformerClassifier:
     understanding context and meaning in file content.
     """
     
-    def __init__(self, model_name='all-MiniLM-L6-v2'):
+    def __init__(self, model_name='all-MiniLM-L6-v2', model=None, local_files_only=None):
         """Initialize the Sentence Transformer classifier.
         
         Args:
             model_name: Name of the sentence-transformers model to use
                        (default: 'all-MiniLM-L6-v2' - 80MB, fast, accurate)
+            model: Optional pre-loaded shared SentenceTransformer instance
+            local_files_only: Force offline loading if True
         """
-        if not SENTENCE_TRANSFORMERS_AVAILABLE:
+        if model is None and not SENTENCE_TRANSFORMERS_AVAILABLE:
             raise ImportError(
                 "sentence-transformers is not installed. "
                 "Install it with: pip install sentence-transformers"
             )
         
         self.model_name = model_name
-        self.model = None
+        self.model = model
+        self.local_files_only = local_files_only
         self.category_embeddings = {}  # Category prototype embeddings
         self.categories = []
         self.trained = False
@@ -357,17 +482,17 @@ class SentenceTransformerClassifier:
         # sharing this classifier instance cannot race on PyTorch's PRNG state.
         self._model_lock = threading.Lock()
         
-        # Initialize the model on first use (lazy loading)
+        # Initialize the model on first use (lazy / shared loading)
         self._initialize_model()
     
     def _initialize_model(self):
-        """Initialize the sentence transformer model (lazy loading)."""
+        """Initialize or attach the shared sentence transformer model."""
         if self.model is None:
             try:
-                logging.info(f"Loading Sentence Transformer model: {self.model_name}")
-                logging.info("First time download may take a minute (model is ~80MB)...")
-                self.model = SentenceTransformer(self.model_name)
-                logging.info(f"Model {self.model_name} loaded successfully!")
+                self.model = get_shared_sentence_transformer(
+                    self.model_name,
+                    local_files_only=self.local_files_only,
+                )
             except Exception as e:
                 logging.error(f"Failed to load Sentence Transformer model: {e}")
                 raise
@@ -457,23 +582,29 @@ class SentenceTransformerClassifier:
         similarities = {}
         for category, category_embedding in self.category_embeddings.items():
             similarity = cosine_similarity(
-                text_embedding, 
+                text_embedding,
                 category_embedding.reshape(1, -1)
             )[0][0]
             similarities[category] = float(similarity)
-        
-        # Get the category with highest similarity
+
+        if not similarities:
+            return 'misc/other', 0.0, {}
+
+        # Convert similarities into calibrated probabilities via temperature-scaled softmax
+        cats = list(similarities.keys())
+        sims = np.array([similarities[c] for c in cats], dtype=float)
+        temperature = 0.1
+        scaled = (sims - np.max(sims)) / temperature
+        exp_scores = np.exp(scaled)
+        probs_arr = exp_scores / np.sum(exp_scores)
+        probabilities = {c: float(p) for c, p in zip(cats, probs_arr)}
+
         predicted_category = max(similarities, key=similarities.get)
-        confidence = similarities[predicted_category]
-        
-        # Convert similarities to pseudo-probabilities (softmax-like normalization)
-        # This makes them comparable to sklearn's predict_proba output
-        total = sum(similarities.values())
-        if total > 0:
-            probabilities = {cat: sim / total for cat, sim in similarities.items()}
-        else:
-            probabilities = {cat: 1.0 / len(similarities) for cat in similarities}
-        
+        max_sim = max(0.0, min(1.0, similarities[predicted_category]))
+        # Scale softmax probability down when raw cosine similarity is weak (< 0.35)
+        similarity_gate = min(1.0, max_sim / 0.35) if max_sim > 0 else 0.0
+        confidence = float(probabilities[predicted_category] * similarity_gate)
+
         return predicted_category, confidence, probabilities
     
     def get_embedding_stats(self):
@@ -488,9 +619,12 @@ class SentenceTransformerClassifier:
 
 class AIFileClassifier:
     """AI-based file classifier using Naive Bayes with content analysis"""
-    def __init__(self, model_path=None, classifier_type='naive_bayes', max_file_size_mb=100, extraction_timeout_seconds=10):
+    def __init__(self, model_path=None, classifier_type='naive_bayes', max_file_size_mb=100, extraction_timeout_seconds=10, sentence_transformer_model=None, local_files_only=None, enable_ocr=False):
         # Create a pipeline with improved vectorizer and classifier
         self.classifier_type = classifier_type
+        self._sentence_transformer_model = sentence_transformer_model
+        self._local_files_only = local_files_only
+        self.enable_ocr = bool(enable_ocr)
         self._create_pipeline()
         self.trained = False
         self.categories = []
@@ -524,7 +658,10 @@ class AIFileClassifier:
         if self.classifier_type == 'sentence_transformer':
             # Use Sentence Transformers for semantic understanding
             if SENTENCE_TRANSFORMERS_AVAILABLE:
-                self.model = SentenceTransformerClassifier()
+                self.model = SentenceTransformerClassifier(
+                    model=self._sentence_transformer_model,
+                    local_files_only=self._local_files_only,
+                )
                 logging.info("Using Sentence Transformer classifier for semantic categorization")
             else:
                 logging.warning("Sentence Transformers not available, falling back to Naive Bayes")
@@ -576,14 +713,25 @@ class AIFileClassifier:
             text_parts = []
             with open(file_path, 'rb') as f:
                 pdf_reader = PdfReader(f)
+                if getattr(pdf_reader, 'is_encrypted', False):
+                    try:
+                        if not pdf_reader.decrypt(''):
+                            logging.debug(f"Skipping password-protected PDF: {file_path}")
+                            return None
+                    except Exception as enc_err:
+                        logging.debug(f"Cannot decrypt PDF {file_path}: {enc_err}")
+                        return None
                 # Extract text from all pages (limit to first 10 pages for performance)
                 max_pages = min(len(pdf_reader.pages), 10)
                 for page_num in range(max_pages):
-                    page = pdf_reader.pages[page_num]
-                    page_text = page.extract_text()
-                    if page_text:
-                        text_parts.append(page_text)
-            
+                    try:
+                        page = pdf_reader.pages[page_num]
+                        page_text = page.extract_text()
+                        if page_text:
+                            text_parts.append(page_text)
+                    except Exception as page_err:
+                        logging.debug(f"Error extracting PDF page {page_num} of {file_path}: {page_err}")
+
             return ' '.join(text_parts) if text_parts else None
         except Exception as e:
             logging.debug(f"PDF extraction error for {file_path}: {e}")
@@ -619,6 +767,23 @@ class AIFileClassifier:
             return ' '.join(text_parts) if text_parts else None
         except Exception as e:
             logging.debug(f"Word document extraction error for {file_path}: {e}")
+            return None
+
+    def _extract_ocr_text(self, file_path):
+        """Extract text from image files via optional local OCR (pytesseract + Pillow)."""
+        try:
+            import pytesseract
+            from PIL import Image
+        except ImportError:
+            return None
+
+        try:
+            with Image.open(file_path) as img:
+                text = pytesseract.image_to_string(img)
+            cleaned = (text or '').strip()
+            return cleaned or None
+        except Exception as e:
+            logging.debug(f"Optional OCR extraction skipped/failed for {file_path}: {e}")
             return None
     
     def extract_features(self, file_path):
@@ -721,10 +886,17 @@ class AIFileClassifier:
                                 args=(file_path,),
                                 timeout_seconds=self.extraction_timeout_seconds
                             )
-                        # Word documents
-                        elif file_extension in ['.docx', '.doc']:
+                        # Modern Word documents (.docx only; legacy binary .doc is skipped)
+                        elif file_extension == '.docx':
                             extracted_text = _run_with_timeout(
                                 self._extract_docx_text,
+                                args=(file_path,),
+                                timeout_seconds=self.extraction_timeout_seconds
+                            )
+                        # Optional local OCR for scanned/screenshot images
+                        elif self.enable_ocr and file_extension in {'.png', '.jpg', '.jpeg', '.tiff', '.tif', '.bmp', '.webp'}:
+                            extracted_text = _run_with_timeout(
+                                self._extract_ocr_text,
                                 args=(file_path,),
                                 timeout_seconds=self.extraction_timeout_seconds
                             )
@@ -1027,36 +1199,198 @@ class AIFileClassifier:
             logging.warning("auto_train_if_needed failed (%s); bootstrap model retained.", e)
             return False
 
+    def record_user_feedback(self, corrections, model_path=None):
+        """Incrementally train on user category overrides and persist feedback samples.
+
+        Args:
+            corrections: Iterable of ``(file_path, corrected_category)`` pairs.
+            model_path: Optional path where updated JSON model should be saved.
+
+        Returns:
+            int: Number of feedback samples incorporated.
+        """
+        if not corrections:
+            return 0
+
+        from .paths import get_data_dir
+
+        feedback_file = get_data_dir() / "user_feedback.json"
+        existing = []
+        if feedback_file.exists():
+            try:
+                existing = json.loads(feedback_file.read_text(encoding="utf-8"))
+                if not isinstance(existing, list):
+                    existing = []
+            except Exception:
+                existing = []
+
+        added = 0
+        for file_path, category in corrections:
+            if not category:
+                continue
+            feat = self.extract_features(Path(file_path))
+            existing.append({"features": feat, "category": str(category)})
+            added += 1
+
+        if added == 0:
+            return 0
+
+        try:
+            feedback_file.parent.mkdir(parents=True, exist_ok=True)
+            feedback_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        except Exception as e:
+            logging.warning(f"Failed to persist user feedback: {e}")
+
+        # Merge bootstrap corpus + user feedback (weighted 3x so user overrides influence priors)
+        texts = [t for t, _ in _BOOTSTRAP_CORPUS]
+        cats = [c for _, c in _BOOTSTRAP_CORPUS]
+        for entry in existing:
+            for _ in range(3):
+                texts.append(entry["features"])
+                cats.append(entry["category"])
+
+        if self.classifier_type == 'sentence_transformer':
+            self.model.train(texts, cats)
+        else:
+            self.model.fit(texts, cats)
+        self.categories = list(set(cats))
+        self.trained = True
+
+        target_model = model_path or (get_data_dir() / "ai_model.json")
+        self.save_model(str(target_model))
+        return added
+
     def save_model(self, model_path):
-        """Save the trained model to disk"""
+        """Save the trained model to disk in safe JSON format (no pickle)."""
         if not self.trained:
             logging.warning("Cannot save untrained model")
             return False
-            
+
         try:
-            # Create directory if it doesn't exist (only if model_path has a directory component)
-            model_dir = os.path.dirname(model_path)
-            if model_dir:  # Only create dir if path has a directory component
+            model_path_str = str(model_path)
+            model_dir = os.path.dirname(model_path_str)
+            if model_dir:
                 os.makedirs(model_dir, exist_ok=True)
-            
-            # Save model and categories
-            with open(model_path, 'wb') as f:
-                pickle.dump((self.model, self.categories), f)
-                
-            logging.info(f"Saved AI classifier model to {model_path}")
+
+            if self.classifier_type == 'sentence_transformer':
+                payload = {
+                    'format': 'sortify_model_v1',
+                    'classifier_type': 'sentence_transformer',
+                    'model_name': self.model.model_name,
+                    'categories': list(self.categories),
+                    'category_embeddings': {
+                        cat: emb.tolist()
+                        for cat, emb in self.model.category_embeddings.items()
+                    },
+                }
+            elif self.classifier_type == 'naive_bayes':
+                vec = self.model.named_steps['vectorizer']
+                clf = self.model.named_steps['classifier']
+                payload = {
+                    'format': 'sortify_model_v1',
+                    'classifier_type': 'naive_bayes',
+                    'categories': list(self.categories),
+                    'vectorizer': {
+                        'analyzer': vec.analyzer,
+                        'ngram_range': list(vec.ngram_range),
+                        'max_features': vec.max_features,
+                        'vocabulary': {k: int(v) for k, v in vec.vocabulary_.items()},
+                        'idf': vec.idf_.tolist(),
+                    },
+                    'classifier': {
+                        'classes': clf.classes_.tolist(),
+                        'class_log_prior': clf.class_log_prior_.tolist(),
+                        'feature_log_prob': clf.feature_log_prob_.tolist(),
+                        'class_count': clf.class_count_.tolist(),
+                        'feature_count': clf.feature_count_.tolist(),
+                        'n_features_in': int(clf.n_features_in_),
+                    },
+                }
+            else:
+                logging.error(
+                    "Safe model persistence does not support classifier_type=%r; "
+                    "use 'naive_bayes' or 'sentence_transformer'.",
+                    self.classifier_type,
+                )
+                return False
+
+            with open(model_path_str, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, indent=2)
+
+            logging.info(f"Saved AI classifier model to {model_path_str}")
             return True
         except Exception as e:
             logging.error(f"Error saving model: {e}")
             return False
-    
+
     def load_model(self, model_path):
-        """Load a trained model from disk"""
+        """Load a trained model from disk (safe JSON format only; rejects pickle)."""
         try:
-            with open(model_path, 'rb') as f:
-                self.model, self.categories = pickle.load(f)
+            model_path_str = str(model_path)
+            if Path(model_path_str).suffix.lower() == '.pkl':
+                logging.error(
+                    "Refusing to load unsafe pickle model '%s'. Please retrain and save as JSON.",
+                    model_path_str,
+                )
+                return False
+
+            with open(model_path_str, 'r', encoding='utf-8') as f:
+                payload = json.load(f)
+
+            if not isinstance(payload, dict) or payload.get('format') != 'sortify_model_v1':
+                logging.error(f"Invalid or unsupported model format in {model_path_str}")
+                return False
+
+            clf_type = payload.get('classifier_type')
+            if clf_type == 'sentence_transformer':
+                if not SENTENCE_TRANSFORMERS_AVAILABLE:
+                    logging.error("Cannot load sentence_transformer model: sentence-transformers unavailable")
+                    return False
+                st_model = SentenceTransformerClassifier(model_name=payload['model_name'])
+                st_model.categories = list(payload['categories'])
+                st_model.category_embeddings = {
+                    cat: np.array(vec, dtype=np.float32)
+                    for cat, vec in payload['category_embeddings'].items()
+                }
+                st_model.trained = True
+                self.classifier_type = 'sentence_transformer'
+                self.model = st_model
+                self.categories = list(payload['categories'])
                 self.trained = True
-                
-            logging.info(f"Loaded AI classifier model from {model_path}")
+            elif clf_type == 'naive_bayes':
+                v_data = payload['vectorizer']
+                c_data = payload['classifier']
+                new_vec = TfidfVectorizer(
+                    analyzer=v_data['analyzer'],
+                    ngram_range=tuple(v_data['ngram_range']),
+                    max_features=v_data['max_features'],
+                    vocabulary=v_data['vocabulary'],
+                )
+                new_vec._tfidf = TfidfTransformer(
+                    norm=new_vec.norm,
+                    use_idf=new_vec.use_idf,
+                    smooth_idf=new_vec.smooth_idf,
+                    sublinear_tf=new_vec.sublinear_tf,
+                )
+                new_vec.idf_ = np.array(v_data['idf'], dtype=np.float64)
+
+                new_clf = MultinomialNB()
+                new_clf.classes_ = np.array(c_data['classes'])
+                new_clf.class_log_prior_ = np.array(c_data['class_log_prior'], dtype=np.float64)
+                new_clf.feature_log_prob_ = np.array(c_data['feature_log_prob'], dtype=np.float64)
+                new_clf.class_count_ = np.array(c_data['class_count'], dtype=np.float64)
+                new_clf.feature_count_ = np.array(c_data['feature_count'], dtype=np.float64)
+                new_clf.n_features_in_ = int(c_data['n_features_in'])
+
+                self.classifier_type = 'naive_bayes'
+                self.model = Pipeline([('vectorizer', new_vec), ('classifier', new_clf)])
+                self.categories = list(payload['categories'])
+                self.trained = True
+            else:
+                logging.error(f"Unsupported classifier_type '{clf_type}' in {model_path_str}")
+                return False
+
+            logging.info(f"Loaded AI classifier model from {model_path_str}")
             return True
         except Exception as e:
             logging.error(f"Error loading model: {e}")

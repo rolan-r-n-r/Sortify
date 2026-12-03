@@ -5,6 +5,7 @@ import hashlib
 import datetime
 from pathlib import Path
 from collections import Counter
+from .file_utils import matches_filename_patterns
 
 # Try to import PIL, but make it optional
 try:
@@ -13,15 +14,6 @@ try:
 except ImportError:
     logging.warning("PIL module not found. Enhanced image analysis will be limited.")
     PIL_AVAILABLE = False
-
-# Try to import OpenCV for advanced image analysis
-try:
-    import cv2
-    import numpy as np
-    OPENCV_AVAILABLE = True
-except ImportError:
-    logging.warning("OpenCV module not found. Advanced image analysis will be limited.")
-    OPENCV_AVAILABLE = False
 
 class ImageAnalyzer:
     """Enhanced image analyzer with advanced categorization capabilities"""
@@ -174,36 +166,44 @@ class ImageAnalyzer:
         return 'Other'
     
     def _detect_ai_source(self, image_path):
-        """Detect if an image is from an AI source based on filename patterns
-        
-        Args:
-            image_path: Path to the image file
-            
-        Returns:
-            str: AI source name or None if not detected
-        """
-        file_name = Path(image_path).name.lower()
-        
-        # Check for AI source patterns in filename
+        """Detect if an image is from an AI source based on filename tokens or metadata."""
+        file_name = Path(image_path).name
+
+        # Check for AI source patterns in filename using boundary-aware matching
         for source, patterns in self.ai_image_sources.items():
-            if any(pattern in file_name for pattern in patterns):
+            if matches_filename_patterns(file_name, patterns):
                 return source
-                
-        # Check for common AI image dimensions and aspect ratios
-        if PIL_AVAILABLE:
-            try:
-                with Image.open(image_path) as img:
-                    # DALL-E often generates 1024x1024 or 512x512 images
-                    if img.size in [(1024, 1024), (512, 512)]:
-                        return 'chatgpt'
-                    # Midjourney often has specific aspect ratios
-                    if img.size[0] == img.size[1]:  # Perfect square
-                        # Further check for Midjourney-specific metadata
-                        if 'midjourney' in str(getattr(img, 'info', {})):
-                            return 'midjourney'
-            except Exception:
-                pass
-                
+
+        return self._detect_ai_source_from_metadata(image_path)
+
+    def _detect_ai_source_from_metadata(self, image_path):
+        """Inspect embedded image metadata (PNG text chunks / EXIF) for AI generators."""
+        if not PIL_AVAILABLE:
+            return None
+        try:
+            path = Path(image_path)
+            if not path.is_file() or path.stat().st_size == 0:
+                return None
+            with Image.open(path) as img:
+                info = getattr(img, 'info', {}) or {}
+                if not info:
+                    return None
+                info_lower = ' '.join(f"{k} {v}" for k, v in info.items()).lower()
+                if (
+                    'parameters' in info
+                    or 'stable diffusion' in info_lower
+                    or 'automatic1111' in info_lower
+                    or 'comfyui' in info_lower
+                    or ('steps:' in info_lower and 'sampler:' in info_lower)
+                ):
+                    return 'stable_diffusion'
+                if 'midjourney' in info_lower:
+                    return 'midjourney'
+                if any(tok in info_lower for tok in ('dall-e', 'dalle', 'openai', 'chatgpt')):
+                    return 'chatgpt'
+        except Exception:
+            pass
+
         return None
         
     def _get_creation_time(self, file_path):
@@ -314,61 +314,21 @@ class ImageAnalyzer:
         return extension in self.supported_formats
         
     def is_whatsapp_media(self, file_path):
-        """Check if the file is a WhatsApp media file based on filename pattern
-        
-        Args:
-            file_path: Path to the file
-            
-        Returns:
-            bool: True if it's a WhatsApp media file, False otherwise
-        """
-        file_name = Path(file_path).name.lower()
-        return 'whatsapp' in file_name or 'wa' in file_name
-        
+        """Check if the file is a WhatsApp media file based on filename pattern."""
+        return matches_filename_patterns(Path(file_path).name, ('whatsapp', 'wa'))
+
     def is_telegram_media(self, file_path):
-        """Check if the file is a Telegram media file based on filename pattern
-        
-        Args:
-            file_path: Path to the file
-            
-        Returns:
-            bool: True if it's a Telegram media file, False otherwise
-        """
-        file_name = Path(file_path).name.lower()
-        return 'telegram' in file_name or 'tg' in file_name
-        
+        """Check if the file is a Telegram media file based on filename pattern."""
+        return matches_filename_patterns(Path(file_path).name, ('telegram', 'tg'))
+
     def is_instagram_media(self, file_path):
-        """Check if the file is an Instagram media file based on filename pattern
-        
-        Args:
-            file_path: Path to the file
-            
-        Returns:
-            bool: True if it's an Instagram media file, False otherwise
-        """
-        file_name = Path(file_path).name.lower()
-        return 'instagram' in file_name or 'ig' in file_name
-        
+        """Check if the file is an Instagram media file based on filename pattern."""
+        return matches_filename_patterns(Path(file_path).name, ('instagram', 'ig'))
+
     def is_facebook_media(self, file_path):
-        """Check if the file is a Facebook media file based on filename pattern
-        
-        Args:
-            file_path: Path to the file
-            
-        Returns:
-            bool: True if it's a Facebook media file, False otherwise
-        """
-        file_name = Path(file_path).name.lower()
-        return 'facebook' in file_name or 'fb' in file_name
-        
+        """Check if the file is a Facebook media file based on filename pattern."""
+        return matches_filename_patterns(Path(file_path).name, ('facebook', 'fb'))
+
     def is_youtube_media(self, file_path):
-        """Check if the file is a YouTube media file based on filename pattern
-        
-        Args:
-            file_path: Path to the file
-            
-        Returns:
-            bool: True if it's a YouTube media file, False otherwise
-        """
-        file_name = Path(file_path).name.lower()
-        return 'youtube' in file_name or 'yt' in file_name
+        """Check if the file is a YouTube media file based on filename pattern."""
+        return matches_filename_patterns(Path(file_path).name, ('youtube', 'yt'))
