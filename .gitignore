@@ -44,6 +44,7 @@ ENV/
 installer/
 redist/
 *.spec
+!Sortify.exe.spec
 
 # Runtime data (user-specific)
 data/*.db
