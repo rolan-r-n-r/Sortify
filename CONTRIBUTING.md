@@ -40,7 +40,7 @@ Basically: Don't be a jerk, and we'll get along great! 😊
    ```
 3. **Add the upstream repo** (so you can stay in sync):
    ```bash
-   git remote add upstream https://github.com/Mrtracker-new/Sortify.git
+   git remote add upstream https://github.com/rolan-r-n-r/Sortify.git
    ```
 
 ### Step 2: Set Up Your Environment
@@ -206,11 +206,11 @@ We don't deploy bugs to production. Here's how to make sure your code works:
 
 ### Running Tests
 ```bash
-# Run everything
-python -m pytest
+# Run everything (offscreen Qt mode for CI/headless shells)
+QT_QPA_PLATFORM=offscreen python -m pytest tests/ -v
 
 # Run one specific test file
-python -m pytest tests/test_categorization.py
+python -m pytest tests/test_categorization_unified.py
 
 # Run with coverage report
 python -m pytest --cov=core --cov=ui
@@ -310,7 +310,7 @@ git commit -m "docs(contributing): make guide more human-friendly"
 
 ## 🐛 Found a Bug? Tell Us!
 
-**Step 1:** Check if someone else already reported it in [GitHub Issues](https://github.com/Mrtracker-new/Sortify/issues).
+**Step 1:** Check if someone else already reported it in [GitHub Issues](https://github.com/rolan-r-n-r/Sortify/issues).
 
 **Step 2:** If not, create a new issue with:
 
@@ -391,7 +391,7 @@ Seriously, **thank you** for contributing! Whether you're fixing a typo or addin
 
 If you have questions, don't hesitate to reach out:
 - 📧 Email: [rolanlobo901@gmail.com](mailto:rolanlobo901@gmail.com)
-- 🐞 Issues: [GitHub Issues](https://github.com/Mrtracker-new/Sortify/issues)
+- 🐞 Issues: [GitHub Issues](https://github.com/rolan-r-n-r/Sortify/issues)
 
 ---
 
