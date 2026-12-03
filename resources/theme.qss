@@ -54,7 +54,7 @@ QGroupBox {
 
 QGroupBox::title {
     subcontrol-origin: margin;
-    subcontrol-position: top chat;
+    subcontrol-position: top left;
     padding: 0 6px;
     left: 10px;
     color: @text_secondary;

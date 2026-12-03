@@ -49,11 +49,9 @@ class ThemeManager:
         Reads the QSS template and replaces variables with palette values.
         """
         try:
-            # Determine path to qss file
-            # Assuming resources/theme.qss relative to project root
-            # Or calculate relative to this file
-            base_dir = Path(__file__).parent.parent
-            qss_path = base_dir / "resources" / "theme.qss"
+            # Resolve resources/theme.qss across both source checkout and frozen builds
+            from core.paths import get_base_path
+            qss_path = get_base_path() / "resources" / "theme.qss"
             
             if not qss_path.exists():
                 logger.warning(f"Stylesheet not found at {qss_path}")
