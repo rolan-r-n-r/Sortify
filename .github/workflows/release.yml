@@ -1,0 +1,137 @@
+name: Release Sortify
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional version label for manual test builds (does not publish a GitHub Release)'
+        required: false
+        default: '0.0.0-manual'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+
+      - name: Run automated test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest tests/ -v
+          python test_category_refactoring.py
+
+  build-windows:
+    name: Build Windows Release Artifacts
+    needs: test
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version string
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+            $label = "${{ github.ref_name }}"
+          } else {
+            $ver = "${{ inputs.tag }}".TrimStart('v')
+            $label = "${{ inputs.tag }}"
+          }
+          "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "release_label=$label" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install build dependencies and spaCy model
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+          python -m spacy download en_core_web_sm
+
+      - name: Build application bundle with PyInstaller
+        run: |
+          python build_tools/build.py
+
+      - name: Package portable Windows zip
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\Sortify.exe\Sortify.exe")) {
+            Write-Error "PyInstaller executable missing at dist\Sortify.exe\Sortify.exe"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path "release_assets" | Out-Null
+          $zipPath = "release_assets\Sortify-${{ steps.version.outputs.release_label }}-windows-portable.zip"
+          Compress-Archive -Path "dist\Sortify.exe\*" -DestinationPath $zipPath -Force
+
+      - name: Build Windows Installer with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          New-Item -ItemType Directory -Force -Path "installer" | Out-Null
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.app_version }}" "build_tools\Sortify.iss"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $setupSrc = "installer\Sortify_Setup.exe"
+          if (-not (Test-Path $setupSrc)) {
+            Write-Error "Installer not produced at $setupSrc"
+            exit 1
+          }
+          Copy-Item $setupSrc "release_assets\Sortify-${{ steps.version.outputs.release_label }}-Setup.exe" -Force
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sortify-windows-${{ steps.version.outputs.release_label }}
+          path: release_assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release_assets/*

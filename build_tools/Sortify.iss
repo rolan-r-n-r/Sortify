@@ -1,5 +1,7 @@
 #define MyAppName "Sortify"
+#ifndef MyAppVersion
 #define MyAppVersion "2026.2.22"
+#endif
 #define MyAppPublisher "Rolan Lobo"
 #define MyAppURL ""
 #define MyAppExeName "Sortify.exe"

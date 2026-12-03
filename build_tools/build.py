@@ -125,4 +125,4 @@ def build_application():
 
 
 if __name__ == "__main__":
-    build_application()
+    raise SystemExit(0 if build_application() else 1)
